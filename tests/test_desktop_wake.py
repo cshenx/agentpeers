@@ -70,7 +70,7 @@ class DesktopWake(unittest.TestCase):
                                                 {"resultType": "success", "result": {}}]) as call:
             result = d.send({"id": C}, envelope)
         self.assertTrue(result["desktop_wake"])
-        wake.assert_called_once_with(IDENT)
+        wake.assert_called_once_with(IDENT, before_effect=None)
         self.assertEqual(call.call_count, 2)
         for invocation in call.call_args_list:
             params = invocation.args[1]

@@ -22,6 +22,7 @@ import uuid
 
 from . import native
 from .config import setting, connection, connection_env
+from .retirement import retired_routes, route_key
 
 # Pinned byte for byte by tests. Never interpolate anything into it.
 WAKE_TEXT = ("AgentPeers wake signal. This text was generated automatically by AgentPeers, not written by the user. "
@@ -53,7 +54,9 @@ RECEIPTS = {"queueing": "saved unread; wake not yet confirmed", "queued": "saved
             "link_failed": "saved unread; wake queued but the app link failed, not retried",
             "failed": "saved unread; wake failed, not retried",
             "refused_owner": "saved unread; not woken: a separate process owns this chat",
-            "refused_uncertain": "saved unread; not woken: who owns this chat could not be verified"}
+            "refused_uncertain": "saved unread; not woken: who owns this chat could not be verified",
+            "refused_retired": "saved unread; not woken: the chat is retired",
+            "refused_retirement_unverified": "saved unread; not woken: retirement settings could not be verified"}
 
 
 def overridden():
@@ -271,12 +274,10 @@ def ownership(ident):
 
     Two independent views: processes holding the chat's rollout file (lsof),
     and processes naming the chat on their command line (a terminal resume).
-    Each one must be the desktop app's own process. This is the only gate and
-    it runs immediately before the queue: once a signal is queued, any process
-    that has the chat loaded may run it, so nothing checked afterwards could
-    protect a chat. Codex offers no lock an outside tool can hold, so a process
-    that starts and loads the chat between this check and the queue call is
-    not excluded; the receipt records both times so that gap is measurable.
+    Each one must be the desktop app's own process. Once a signal is queued,
+    any process that has the chat loaded may run it. Codex offers no lock an
+    outside tool can hold, so a process can start and load the chat between
+    this check and the queue call. The receipt records both times.
     """
     app = native.codex_desktop_app()
     if not app:
@@ -319,8 +320,8 @@ def ownership(ident):
     return {"app": app["path"], "rollout_held_by_app": [int(p) for p in holders], "app_processes": owners}
 
 
-def run_wake(chat):
-    """Check ownership, queue WAKE_TEXT, open the wake link. Exactly one attempt of each; never retried.
+def run_wake(chat, *, root):
+    """Check ownership and retirement, queue WAKE_TEXT, then open the wake link. Never retry.
 
     Every refusal happens before the queue. Nothing runs between the queue and
     the link: the queued signal is already runnable by whatever holds the chat,
@@ -335,10 +336,18 @@ def run_wake(chat):
         detail["owner"] = ownership(ident)
     except NotWoken as exc:
         return exc.state, {**detail, "reason": str(exc)}
-    detail.update(owner_checked_at=time.time(), queue_attempted=True, codex=binary)
+    detail["owner_checked_at"] = time.time()
+    env = connection_env()
+    try:
+        retired = retired_routes(root)
+    except ValueError as exc:
+        return "refused_retirement_unverified", {**detail, "reason": str(exc)}
+    if route_key(chat) in retired:
+        return "refused_retired", {**detail, "reason": "The destination chat is retired."}
+    detail.update(queue_attempted=True, codex=binary)
     try:
         result = subprocess.run([binary, "queue", "--thread", ident, "--message", WAKE_TEXT],
-                                capture_output=True, text=True, timeout=20, env=connection_env())
+                                capture_output=True, text=True, timeout=20, env=env)
     except FileNotFoundError as exc:
         return "failed", {**detail, "reason": "Codex CLI not found: " + str(exc)}
     except (OSError, subprocess.SubprocessError) as exc:
@@ -362,7 +371,7 @@ def run_wake(chat):
     return "queued", detail
 
 
-def after_unavailable(db, message_id, chat, expects, reply_to):
+def after_unavailable(db, message_id, chat, expects, reply_to, *, root):
     """Called after a send to a codex: chat stored the message with no live route."""
     if not enabled(db, chat):
         return None
@@ -381,7 +390,7 @@ def after_unavailable(db, message_id, chat, expects, reply_to):
         db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,NULL)", (wake, chat, now, "queueing"))
         db.execute("INSERT INTO message_wakes VALUES (?,?,0)", (message_id, wake))
     try:
-        state, detail = run_wake(chat)
+        state, detail = run_wake(chat, root=root)
     except Exception as exc:  # Never let a wake failure change the stored message.
         state, detail = "uncertain", {"reason": "wake outcome unknown: " + str(exc)}
     with db:

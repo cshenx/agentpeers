@@ -36,6 +36,12 @@ class Unconfirmed(Exception):
     """Might have reached the destination. Do not automatically retry."""
 
 
+class RetirementRefusal(Exception):
+    """The pre-effect roster check refused delivery."""
+
+    desktop_wake = False
+
+
 def owned_path(path, kind):
     path = Path(path)
     info = path.lstat()
@@ -194,7 +200,7 @@ def shared_threads():
         return loaded_threads(client)
 
 
-def send_codex(destination, envelope):
+def send_codex(destination, envelope, *, before_effect=None):
     """Prefer a loaded shared-server thread, then the separate desktop owner.
 
     Fallback is allowed only before submitting any message payload. A closed
@@ -215,10 +221,13 @@ def send_codex(destination, envelope):
                 present = False
             if present:
                 try:
-                    result = client.call("turn/start", {
+                    params = {
                         "threadId": destination["id"].split(":", 1)[1], "input": [],
                         "toolOutput": {"name": "agentpeers", "output": json.dumps(envelope, ensure_ascii=False)}
-                    })
+                    }
+                    if before_effect is not None:
+                        before_effect()
+                    result = client.call("turn/start", params)
                     return {"transport": "codex-shared-server", "ack": result,
                             "note": "Native tool output accepted; explicit receiver read still required"}
                 except (Unavailable, OSError, ValueError, KeyError) as exc:
@@ -227,7 +236,7 @@ def send_codex(destination, envelope):
             client.__exit__()
     try:
         with Desktop() as desktop:
-            return desktop.send(destination, envelope)
+            return desktop.send(destination, envelope, before_effect=before_effect)
     except Unavailable as exc:
         raise Unavailable("No AgentPeers receive route: target is not verified loaded on the shared server "
                           "and the desktop adapter is unavailable. Native Codex session messaging may still work; "
@@ -484,7 +493,7 @@ class Desktop:
                               code="desktop_owner_incompatible", desktop_connected=True, desktop_owner_found=True)
         return result["handledByClientId"]
 
-    def wake(self, ident):
+    def wake(self, ident, *, before_effect=None):
         """Open only a confirmed stored local chat, with no prompt in the URL.
 
         The app owns any resume and its normal admission/permissions. A launch
@@ -500,6 +509,8 @@ class Desktop:
                 raise ValueError("stored chat ID mismatch")
             if "archived_sessions" in Path(thread.get("path") or "").parts:
                 raise ValueError("archived chats are not opened automatically")
+            if before_effect is not None:
+                before_effect()
             result = subprocess.run(["/usr/bin/open", "-g", "codex://threads/" + ident],
                                     capture_output=True, timeout=5)
             if result.returncode:
@@ -520,7 +531,7 @@ class Desktop:
                                       desktop_connected=True, desktop_owner_found=False) from exc
                 time.sleep(.25)
 
-    def send(self, destination, envelope):
+    def send(self, destination, envelope, *, before_effect=None):
         ident = destination["id"].split(":", 1)[1]
         woke = False
         try:
@@ -528,7 +539,7 @@ class Desktop:
         except Unavailable as exc:
             if exc.diagnostics.get("code") != "desktop_owner_missing" or not desktop_wake_enabled():
                 raise
-            owner = self.wake(ident)
+            owner = self.wake(ident, before_effect=before_effect)
             woke = True
         # The peer message is a tool result, never a human/user instruction.
         output = {"name": "agentpeers", "output": json.dumps(envelope, ensure_ascii=False)}
@@ -537,6 +548,8 @@ class Desktop:
                    "context": {"prompt": "", "workspaceRoots": [], "addedFiles": [],
                                "fileAttachments": [], "imageAttachments": [], "ideContext": None}}
         try:
+            if before_effect is not None:
+                before_effect()
             result = self.call("thread-follower-steer-turn", {
                 "conversationId": ident, "input": [], "toolOutput": output,
                 "restoreMessage": restore, "clientUserMessageId": envelope["id"], "attachments": []
@@ -548,6 +561,8 @@ class Desktop:
             if not ("not being streamed" in error or "not currently running" in error
                     or "active turn" in error and "ended" in error):
                 raise Unconfirmed("desktop steer rejected: " + error)
+            if before_effect is not None:
+                before_effect()
             result = self.call("thread-follower-start-turn", {
                 "conversationId": ident, "turnStart": {
                     "request": {"threadId": ident, "input": [], "toolOutput": output,
@@ -558,6 +573,9 @@ class Desktop:
             if result.get("resultType") != "success":
                 raise Unconfirmed("desktop start rejected: " + str(result.get("error")))
             return {"transport": "desktop-start", "ack": result.get("result"), "desktop_wake": woke}
+        except RetirementRefusal as exc:
+            exc.desktop_wake = woke
+            raise
         except (OSError, TimeoutError, ValueError) as exc:
             raise Unconfirmed("desktop submission outcome unknown: " + str(exc)) from exc
 
@@ -609,7 +627,7 @@ def receive_route(actor):
     return result
 
 
-def send_claude(destination, envelope):
+def send_claude(destination, envelope, *, before_effect=None):
     path = owned_path(destination["socket"], stat.S_ISSOCK)
     key = claude_home() / "sessions" / (
         str(destination["pid"]) + "." + hashlib.sha256(str(path).encode()).hexdigest() + ".key")
@@ -636,9 +654,11 @@ def send_claude(destination, envelope):
             conn.connect(str(path))
         except OSError as exc:
             raise Unavailable("Claude session cannot be reached: " + str(exc)) from exc
+        data = (json.dumps({"type": "auth", "token": token}) + "\n" + json.dumps(payload) + "\n").encode()
+        if before_effect is not None:
+            before_effect()
         try:
-            data = json.dumps({"type": "auth", "token": token}) + "\n" + json.dumps(payload) + "\n"
-            conn.sendall(data.encode())
+            conn.sendall(data)
             conn.shutdown(socket.SHUT_WR)
         except OSError as exc:
             raise Unconfirmed("Claude write outcome unknown: " + str(exc)) from exc

@@ -28,7 +28,7 @@ class ReturnJourney(unittest.TestCase):
                       'checked_at': 10, 'proof': 'candidate only'}
 
     def send(self, expects='reply'):
-        def deliver(target, envelope):
+        def deliver(target, envelope, *, before_effect=None):
             saved = self.bridge.get(envelope['id'])
             self.assertEqual(saved['return_route'], self.route)
             self.assertEqual(envelope['return_route'], self.route)

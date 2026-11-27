@@ -71,7 +71,7 @@ Only you, in your own terminal, or the chat itself can turn wake on. A sender ne
 When wake is on for a chat and a reply or a new message expecting an acknowledgment or reply finds no live route (no loaded shared-server terminal, no desktop channel), AgentPeers:
 
 1. saves the message unread in the mailbox, exactly as without wake;
-2. checks that nothing outside the desktop app owns the chat: every process holding the chat's rollout file, or naming the chat on its command line, must belong to the app itself. A terminal Codex session (on its own embedded server or any other) or anything it cannot trace means **no wake**, reported as `saved unread; not woken: …`. This is the only check, and it runs immediately before the queue: once the signal is queued, whatever has the chat loaded may run it, so no later check could protect the chat. Codex offers no lock that an outside tool can hold, so a process that starts and loads the chat in the moment between this check and the queue cannot be excluded; the receipt records both times;
+2. checks that nothing outside the desktop app owns the chat and then rereads the retirement settings. Every process holding the chat's rollout file or naming the chat on its command line must belong to the app itself. An outside or unverified owner, a retired chat ID, or unavailable retirement settings means **no wake**, reported as `saved unread; not woken: …`. Once the signal is queued, whatever has the chat loaded may run it. Codex offers no lock that an outside tool can hold, so a process can still load the chat between the ownership check and the queue. The receipt records both times.
 3. queues one fixed wake signal for that chat with the Codex CLI bundled in the app (`codex queue --thread <id>`);
 4. opens the app's wake link in the background (`open -g codex://threads/wake/<id>`).
 
@@ -255,3 +255,45 @@ python3 -m venv .venv
 ```
 
 Building the package uses setuptools. The bundled plugin launcher needs only Python's standard library; installing the standalone command is optional. This package also contains the self-hosted personal-agent service; its separate setup is in [Connect Grokbot and Dot](personal-agents.md). Cloud deployment uses that guide's separate build tools.
+
+## Retired destinations
+
+An operator can put a private `retired-routes.json` file (mode `0600`) in
+the shared local mailbox directory. Each row contains `retired` and
+`replacement`. Use full session IDs for known retired chats and add any
+retired native names that should also fail before discovery. Keep the list
+aligned with the operator's current ownership roster.
+
+```json
+[
+  {"retired": "codex:00000000-0000-4000-8000-000000000001", "replacement": "Current owner"},
+  {"retired": "Old role name", "replacement": "Current owner"}
+]
+```
+
+The private settings file can also point to a roster with
+`{"roster_file": "/absolute/path/to/retired.json"}`. The roster holds the
+same list of rows and must be a regular file owned by the local user with
+group and other write permissions disabled. Place it in a stable directory tree
+writable only by trusted principals, including the directories reached through
+any parent symlinks. Use `null` when a successor is unknown. AgentPeers reads the settings on each new send, so an atomic
+roster replacement takes effect without restarting sessions. A missing
+or invalid configured roster blocks new sends. JSON objects with duplicate
+keys are invalid in both the settings file and the roster.
+
+AgentPeers refuses retired destinations in local CLI and MCP sends and shows
+the listed replacement for the sender to choose explicitly. This covers names
+associated with a retired ID and named replies that would otherwise fall back
+to the original sender's exact mailbox during a desktop connection outage.
+AgentPeers rereads the roster after discovery and the sender's return-route
+probe, when used, before assigning a recipient mailbox. A request refused at
+this point keeps its receipt ID with no assigned recipient. Once the mailbox
+is assigned, native transports reread the roster for the exact recipient and
+any requested name before opening a desktop wake link or submitting a message.
+A refusal there stops further native delivery and skips the wake queue. The
+saved message and any read acknowledgment remain in the receipt. The recipient
+may already have collected it during the transport probes or after an earlier
+desktop wake link opened. Existing messages and receipts remain readable after
+retirement. The standard Codex wake path checks the exact chat ID against the
+current roster again before queueing. Each check uses a snapshot. A refresh can
+still occur between the last check and the action it protects.
