@@ -274,10 +274,11 @@ def ownership(ident):
 
     Two independent views: processes holding the chat's rollout file (lsof),
     and processes naming the chat on their command line (a terminal resume).
-    Each one must be the desktop app's own process. Once a signal is queued,
-    any process that has the chat loaded may run it. Codex offers no lock an
-    outside tool can hold, so a process can start and load the chat between
-    this check and the queue call. The receipt records both times.
+    The sender and verified ancestor shells can name the chat without claiming
+    it. Every file holder and other naming process must belong to the desktop app. Once a
+    signal is queued, any process that has the chat loaded may run it. Codex
+    offers no lock an outside tool can hold, so a process can start and load
+    the chat between this check and the queue call. The receipt records both times.
     """
     app = native.codex_desktop_app()
     if not app:
@@ -285,7 +286,7 @@ def ownership(ident):
     path = rollout(ident)
     try:
         held = subprocess.run(["/usr/sbin/lsof", "-t", "--", str(path)], capture_output=True, text=True, timeout=15)
-        listing = subprocess.run(["/bin/ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10)
+        listing = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError) as exc:
         raise NotWoken("refused_uncertain", "could not list the chat's processes: " + str(exc)) from exc
     if held.returncode == 0 and held.stdout.strip():
@@ -296,20 +297,40 @@ def ownership(ident):
         raise NotWoken("refused_uncertain", "lsof gave no clear answer (exit " + str(held.returncode) + ")")
     if listing.returncode or not listing.stdout.strip():
         raise NotWoken("refused_uncertain", "the process list could not be read")
-    own, pid = set(), os.getpid()
-    while pid > 1 and len(own) < 30:  # This command and the shell that started it may name the chat.
+    parents, naming = {}, []
+    for line in listing.stdout.split("\n"):
+        fields = line.split(None, 2)
+        if not fields:
+            continue
+        if len(fields) != 3 or not all(field.isdecimal() for field in fields[:2]):
+            raise NotWoken("refused_uncertain", "the process list contains an unreadable row")
+        pid, parent, command = fields
+        if int(pid) in parents:
+            raise NotWoken("refused_uncertain", "the process list contains a repeated process id")
+        parents[int(pid)] = int(parent)
+        if ident in command:
+            naming.append(pid)
+
+    # Trace the sender using the same listing that supplied the command lines.
+    sender = os.getpid()
+    own, pid = set(), sender
+    while pid > 1 and pid in parents and len(own) < 30:
+        if pid in own:
+            raise NotWoken("refused_uncertain", "the sender's process ancestry contains a cycle")
         own.add(pid)
-        info = process(pid)
-        if info is None:
-            break
-        pid = info[0]
-    naming = [line.split(None, 1)[0] for line in listing.stdout.splitlines()
-              if ident in line and not (line.split(None, 1)[0].isdigit() and int(line.split(None, 1)[0]) in own)]
+        pid = parents[pid]
     owners = []
     for pid in dict.fromkeys(holders + naming):
         if not pid.isdigit():
             raise NotWoken("refused_uncertain", "unreadable process id " + repr(pid))
-        owned = app_owned(int(pid), app["path"])
+        candidate = int(pid)
+        if pid not in holders and candidate in own:
+            if candidate == sender:
+                continue
+            info = process(candidate)
+            if info and info[0] == parents[candidate] and info[1] in {"/bin/sh", "/bin/bash", "/bin/zsh"}:
+                continue
+        owned = app_owned(candidate, app["path"])
         if owned is None:
             raise NotWoken("refused_uncertain", "could not trace process " + pid + " to its parent")
         if not owned:

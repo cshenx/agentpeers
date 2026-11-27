@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.4 — optional retired destinations and wake ownership
+
+- Allow operators to configure a private roster of retired local names and session IDs. AgentPeers refuses retired destinations and shows the configured replacement without forwarding the message. Installations without a roster keep their current routing.
+- Use the same process listing to trace the sending shell and check which commands name a Codex chat. This avoids a false wake refusal when a separate parent lookup fails. File holders and other possible owners still undergo the ownership check.
+
 ## 0.11.3 — remove an internal machine label from a code comment
 
 - Replace a machine label in a test comment with neutral wording. No behavior change.
