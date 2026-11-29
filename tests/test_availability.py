@@ -227,12 +227,13 @@ class AvailabilityJourney(unittest.TestCase):
              patch.dict(os.environ, {'AGENTPEERS_HOME': folder, 'AGENTPEERS_WAKE': 'off'}), \
              patch.object(native, 'receive_route', return_value={'status': 'available'}), \
              patch.object(native, 'send_codex', side_effect=self.missing_owner()), \
-             patch.object(native, 'codex_sessions', return_value=[]), Bridge() as bridge:
+             patch.object(native, 'codex_sessions', return_value=[]) as discover, Bridge() as bridge:
             sent = bridge.send(A, alternate, 'hello', 'test only')
-            self.assertEqual(sent['recipient'], C)
+            self.assertEqual(sent['recipient'], alternate)
             self.assertEqual(sent['requested_to'], alternate)
             self.assertFalse(sent['local_recipient_verified'])
             self.assertIn('No local recipient was verified', sent['delivery_note'])
+            discover.assert_called_once_with(exact_id=C)
 
     def test_loaded_local_codex_remains_verified_when_submission_is_uncertain(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'AGENTPEERS_HOME': folder}), \

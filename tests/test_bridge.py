@@ -109,7 +109,7 @@ class BridgeJourney(unittest.TestCase):
     def test_codex_uuid_spellings_share_one_mailbox_without_rewriting_rows(self):
         uid = uuid.UUID("a1b2c3d4-1234-4567-8901-123456789abc")
         canonical = "codex:" + str(uid)
-        alias = "codex:" + str(uid).upper()
+        alias = "codex:" + uid.hex.upper()
         legacy_sender = "codex:" + C[6:].replace("-", "")
         wrong_runtime = "claude:" + str(uid)
         legacy_ids = []
@@ -124,6 +124,13 @@ class BridgeJourney(unittest.TestCase):
 
         with patch.object(native, "send_codex", return_value={"transport": "fixture"}) as submit:
             current = self.bridge.send(A, alias, "new row", SCOPE)
+            stored = self.bridge.db.execute("SELECT id FROM messages WHERE recipient=? AND read_at IS NULL",
+                                            (alias,))
+            self.assertIn(current["id"], {row[0] for row in stored})
+            self.assertEqual((current["recipient"], current["requested_to"]), (alias, alias))
+            self.assertEqual(submit.call_args.args[0]["id"], canonical)
+            self.assertEqual(submit.call_args.args[1]["to"], canonical)
+            self.assertEqual(submit.call_args.args[1]["requested_to"], alias)
             unrelated = self.bridge.send(A, C, "other mailbox", SCOPE)
             expected = {*legacy_ids, current["id"]}
             for actor in (canonical, alias, "codex:" + uid.urn):
@@ -133,6 +140,8 @@ class BridgeJourney(unittest.TestCase):
                     self.assertEqual({row["id"] for row in self.bridge.inbox(actor, unread=True)}, expected)
             for actor in (C, wrong_runtime):
                 self.assertTrue(expected.isdisjoint(row["id"] for row in self.bridge.inbox(actor)))
+                with self.assertRaises(ValueError):
+                    self.bridge.ack(current["id"], actor)
                 with self.assertRaises(ValueError):
                     self.bridge.reply(legacy_ids[0], actor, "not addressed")
             with self.assertRaises(ValueError):
@@ -146,7 +155,9 @@ class BridgeJourney(unittest.TestCase):
                              (alias, alias, alias))
             self.assertEqual(self.bridge.get(current["id"])["replacement"], {})
             reply = self.bridge.reply(legacy_ids[1], canonical, "read and replied")
-            self.assertEqual((reply["requested_to"], reply["recipient"], reply["scope"]), (legacy_sender, C, SCOPE))
+            self.assertEqual((reply["requested_to"], reply["recipient"], reply["scope"]),
+                             (legacy_sender, legacy_sender, SCOPE))
+            self.assertEqual(submit.call_args.args[0]["id"], C)
             self.assertEqual(self.bridge.get(legacy_ids[1])["read_by"], canonical)
             self.assertEqual(submit.call_count, 3)
 

@@ -524,9 +524,12 @@ class Bridge:
             check_recipient(recipient)
         except ValueError as exc:
             return refuse_unassigned(exc)
+        # Older readers match the stored exact address literally. Keep its
+        # spelling here and use the canonical recipient for native delivery and wake.
+        mailbox_recipient = recipient if by_name else requested_to
         with self.db:
             observed = json.dumps({"local_recipient_verified": True}) if local_recipient_verified else None
-            self.db.execute("UPDATE messages SET recipient=?,detail=? WHERE id=?", (recipient, observed, ident))
+            self.db.execute("UPDATE messages SET recipient=?,detail=? WHERE id=?", (mailbox_recipient, observed, ident))
             self.db.execute("UPDATE message_routes SET sender_name=?,recipient_name=? WHERE message_id=?",
                             (sender_name, requested_to if by_name else None, ident))
             if target is not None:

@@ -368,7 +368,7 @@ class WakeOnSend(Base):
                 self.assertTrue(message["mailbox_available"])
                 self.assertIsNotNone(message["wake"])
                 self.assertEqual(message["wake"]["state"], "queued")
-                self.assertEqual(message["recipient"], C)
+                self.assertEqual(message["recipient"], args["to"])
                 self.assertTrue(repeated["reused_id"])
                 self.assertFalse(repeated["submission_attempted"])
                 self.assertEqual(repeated["wake"], message["wake"])
@@ -376,6 +376,7 @@ class WakeOnSend(Base):
                 self.assertEqual(repeated["reuse_note"],
                                  "Existing receipt returned. No message was resent and no new wake was queued.")
                 self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+                self.assertIsNotNone(codex_wake.outstanding(self.bridge.db, C, time.time()))
                 inbox = dispatch("inbox", {"unread": True}, actor=args["to"])
                 self.assertEqual([row["id"] for row in inbox], [message["id"]])
                 self.assertIsNone(codex_wake.outstanding(self.bridge.db, C, time.time()))

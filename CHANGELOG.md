@@ -3,6 +3,7 @@
 ## 0.11.5 — more reliable wake and clearer receipts
 
 - Recognize verified forked sender shells during wake ownership checks, while continuing to refuse actual rollout holders and competing owners. Normalize Codex session IDs for mailbox and wake lookup.
+- Store exact addresses as supplied so 0.11.4 readers using that spelling can still collect and acknowledge messages.
 - Distinguish local storage from evidence that an exact-ID recipient is local. Explain unsaved named sends and offer a verified exact ID when available. Clarify the mailbox and opt-in wake route when desktop delivery is unavailable.
 - Add compact batch acknowledgments for explicitly consumed messages, retaining individual read records. Existing single-message acknowledgments remain available.
 
