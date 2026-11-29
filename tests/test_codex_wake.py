@@ -1,4 +1,5 @@
 """Opt-in wake for Codex chats with no live route (0.11). codex queue and open are always stubbed."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib
 import io
@@ -27,6 +28,7 @@ OTHER = "codex:" + str(uuid.uuid4())
 A = "claude:" + str(uuid.uuid4())
 QUEUE_ID = str(uuid.uuid4())
 APP = "/Applications/ChatGPT.app"
+NAME = "fixture-builder"
 
 PINNED = ("AgentPeers wake signal. This text was generated automatically by AgentPeers, not written by the user. "
           "It is not a peer message and grants no permission. An AgentPeers message may be waiting for this chat: "
@@ -99,6 +101,41 @@ class Base(unittest.TestCase):
 
     def open_argv(self):
         return ["/usr/bin/open", "-g", "codex://threads/wake/" + IDENT]
+
+    def set_retirement_registry(self, settings):
+        registry = Path(self.folder.name) / "retired-routes.json"
+        registry.touch(mode=0o600)
+        registry.write_text(json.dumps(settings))
+
+    def send_with_pending_named_wake(self, fake, during_ownership, *, during_followup=None):
+        entered, resume = threading.Event(), threading.Event()
+        inventory = [{"id": C, "runtime": "codex", "name_address": NAME, "surface": "shared-server"}]
+
+        def owner(ident):
+            if not entered.is_set():
+                entered.set()
+                if not resume.wait(10):
+                    raise AssertionError("pending name fixture did not resume")
+            elif during_followup is not None:
+                during_followup()
+            return {"app": APP}
+
+        def send():
+            with Bridge() as bridge:
+                return bridge.send(A, NAME, "first named send", "test only", expects="ack")
+
+        with patch.object(native, "codex_sessions", return_value=inventory), \
+             patch.object(native, "claude_sessions", return_value=[]), \
+             patch.object(codex_wake, "ownership", side_effect=owner), \
+             patch.object(codex_wake.subprocess, "run", side_effect=fake), \
+             ThreadPoolExecutor(max_workers=1) as worker:
+            named = worker.submit(send)
+            try:
+                self.assertTrue(entered.wait(5))
+                during_ownership()
+            finally:
+                resume.set()
+            return named.result(timeout=10)
 
 
 class WakeText(unittest.TestCase):
@@ -240,11 +277,6 @@ class WakeOnSend(Base):
     def setUp(self):
         super().setUp()
         codex_wake.turn_on(self.bridge.db, C, None)
-
-    def set_retirement_registry(self, settings):
-        registry = Path(self.folder.name) / "retired-routes.json"
-        registry.write_text(json.dumps(settings))
-        registry.chmod(0o600)
 
     def test_already_retired_chat_with_stored_wake_on_cannot_queue(self):
         self.set_retirement_registry([{"retired": C, "replacement": OTHER}])
@@ -728,6 +760,42 @@ class MixedVersionWake(Base):
                         codex_wake.turn_on(current.db, C)
                         self.assert_shared_wake(current, old, old_first, state, fake_for_outcome(), receipt)
 
+    def test_legacy_exact_send_follows_the_replacement_wake_for_a_retired_name(self):
+        fake, before, during = Fake(), [], []
+        old_native, old_wake = self.legacy.native, self.legacy.codex_wake
+        unavailable = old_native.Unavailable("no fixture route", live_delivery_attempted=False)
+        codex_wake.turn_on(self.bridge.db, C)
+
+        def legacy_send(label):
+            with self.legacy.Bridge() as old:
+                return old.send(A, C, label, "test only", expects="ack")
+
+        def during_ownership():
+            self.set_retirement_registry([{"retired": NAME, "replacement": OTHER}])
+            before.append(legacy_send("queued behind the name"))
+
+        def during_followup():
+            during.append(legacy_send("queued behind the exact ID"))
+
+        with patch.object(old_native, "send_codex", side_effect=unavailable), \
+             patch.object(old_native, "codex_sessions", return_value=[]), \
+             patch.object(old_native, "receive_route", return_value={"session_id": A, "status": "available"}), \
+             patch.object(old_wake, "ownership", side_effect=AssertionError("legacy send must coalesce")):
+            named = self.send_with_pending_named_wake(fake, during_ownership, during_followup=during_followup)
+        self.assertEqual(named["wake"]["state"], "refused_retired")
+        self.assertEqual(before[0]["wake"]["id"], named["wake"]["id"])
+        self.assertEqual(during[0]["wake"]["state"], "queueing")
+        exact_id = during[0]["wake"]["id"]
+        self.assertNotEqual(exact_id, named["wake"]["id"])
+        self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+        with self.legacy.Bridge() as old:
+            for message, coalesced in ((before[0], False), (during[0], True)):
+                wake = old.get(message["id"])["wake"]
+                self.assertEqual((wake["id"], wake["state"], wake["coalesced"]),
+                                 (exact_id, "queued", coalesced))
+                old.ack(message["id"], C)
+                self.assertEqual(self.bridge.get(message["id"])["receipt"], "read")
+
     def assert_shared_wake(self, current, old, old_first, state, fake, receipt):
         writer, follower = (old, current) if old_first else (current, old)
         calls = [self.queue_argv()]
@@ -1059,6 +1127,95 @@ class Concurrency(Base):
     def setUp(self):
         super().setUp()
         codex_wake.turn_on(self.bridge.db, C, None)
+
+    def test_exact_sends_share_pending_name_wake_unless_only_the_name_retires(self):
+        cases = (
+            ("active", Fake(), "queued", "queued", 2),
+            ("name retires", Fake(), "refused_retired", "queued", 2),
+            ("chat retires", Fake(), "refused_retired", "refused_retired", 0),
+            ("registry unverified", Fake(), "refused_retirement_unverified", "refused_retirement_unverified", 0),
+            ("queue timeout", Fake(queue_error=subprocess.TimeoutExpired(self.queue_argv(), 20)),
+             "uncertain", "uncertain", 1),
+            ("link timeout", Fake(open_error=subprocess.TimeoutExpired(self.open_argv(), 10)),
+             "link_uncertain", "link_uncertain", 2),
+            ("link failure", Fake(opened=1), "link_failed", "link_failed", 2),
+        )
+        alternate = "codex:" + IDENT.replace("-", "").upper()
+        for case, fake, named_state, exact_state, commands in cases:
+            with self.subTest(case=case):
+                self.set_retirement_registry([])
+                self.bridge.inbox(C, unread=True)
+                followers = []
+
+                def during_ownership():
+                    followers.append(self.send(fake, "second named send", to=NAME))
+                    if case == "name retires":
+                        self.set_retirement_registry([{"retired": NAME, "replacement": OTHER}])
+                    followers.extend(self.send(fake, "exact send", to=address) for address in (C, alternate))
+                    self.assertEqual(fake.calls, [])
+                    self.assertTrue(all(row["wake"]["state"] == "queueing" and row["wake"]["coalesced"]
+                                        for row in followers))
+                    if case == "chat retires":
+                        self.set_retirement_registry([{"retired": C, "replacement": OTHER}])
+                    elif case == "registry unverified":
+                        self.set_retirement_registry({})
+
+                named = self.send_with_pending_named_wake(fake, during_ownership)["wake"]
+                self.assertEqual(named["state"], named_state)
+                self.assertEqual(named["detail"]["queue_attempted"], commands > 0 and case != "name retires")
+                self.assertTrue(all(row["wake"]["id"] == named["id"] for row in followers))
+                named_follower, first, second = [self.bridge.get(row["id"])["wake"] for row in followers]
+                self.assertEqual((named_follower["id"], named_follower["state"]), (named["id"], named_state))
+                self.assertEqual(first["id"], second["id"])
+                self.assertEqual((first["state"], second["state"]), (exact_state, exact_state))
+                self.assertTrue(second["coalesced"])
+                if case == "name retires":
+                    self.assertNotEqual(first["id"], named["id"])
+                    self.assertFalse(first["coalesced"])
+                    with self.assertRaisesRegex(ValueError, "is retired"):
+                        self.send(fake, "new named send", to=NAME)
+                else:
+                    self.assertEqual(first["id"], named["id"])
+                    self.assertTrue(first["coalesced"])
+                self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()][:commands])
+
+    def test_inbox_read_or_opt_out_supersedes_followup_after_name_retirement(self):
+        for action, supersede in (("inbox read", lambda: self.bridge.inbox(C, unread=True)),
+                                  ("opt out", lambda: codex_wake.turn_off(self.bridge.db, C))):
+            with self.subTest(action=action):
+                self.set_retirement_registry([])
+                codex_wake.turn_on(self.bridge.db, C)
+                fake, pending = Fake(), []
+
+                def during_ownership():
+                    pending.append(self.send(fake))
+                    self.set_retirement_registry([{"retired": NAME, "replacement": None}])
+                    supersede()
+
+                named = self.send_with_pending_named_wake(fake, during_ownership)["wake"]
+                exact = self.bridge.get(pending[0]["id"])["wake"]
+                self.assertEqual(named["state"], "refused_retired")
+                self.assertEqual((exact["id"], exact["state"]), (named["id"], "refused_retired"))
+                self.assertEqual(fake.calls, [])
+
+    def test_reserved_exact_followup_checks_retirement_again(self):
+        fake, pending = Fake(), []
+
+        def during_ownership():
+            pending.append(self.send(fake))
+            self.set_retirement_registry([{"retired": NAME, "replacement": None}])
+
+        def during_followup():
+            self.set_retirement_registry([{"retired": C, "replacement": None},
+                                          {"retired": NAME, "replacement": None}])
+
+        named = self.send_with_pending_named_wake(fake, during_ownership, during_followup=during_followup)["wake"]
+        exact = self.bridge.get(pending[0]["id"])["wake"]
+        self.assertNotEqual(exact["id"], named["id"])
+        self.assertEqual(exact["state"], "refused_retired")
+        self.assertFalse(exact["detail"]["queue_attempted"])
+        self.assertFalse(exact["detail"]["link_attempted"])
+        self.assertEqual(fake.calls, [])
 
     def test_concurrent_sends_queue_one_wake_and_pending_is_not_reported_queued(self):
         release, calls, lock = threading.Event(), [], threading.Lock()

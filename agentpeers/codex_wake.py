@@ -410,8 +410,11 @@ def run_wake(chat, *, requested_to, root):
         retired = retired_routes(root)
     except ValueError as exc:
         return "refused_retirement_unverified", {**detail, "reason": str(exc)}
-    if route_key(requested_to) in retired or route_key(chat) in retired:
+    if route_key(chat) in retired:
         return "refused_retired", {**detail, "reason": "The destination chat is retired."}
+    if route_key(requested_to) in retired:
+        return "refused_retired", {**detail, "reason": "The destination chat is retired.",
+                                   "retired_name_only": True}
     detail.update(queue_attempted=True, codex=binary)
     try:
         result = subprocess.run([binary, "queue", "--thread", ident, "--message", WAKE_TEXT],
@@ -443,6 +446,45 @@ def run_wake(chat, *, requested_to, root):
     return "queued", detail
 
 
+def reserve_exact_followup(db, chat, refused_wake, now):
+    """Inside the refusal transaction, move eligible exact-ID sends to one new wake."""
+    current = outstanding(db, chat, now)
+    if (current is None or current["id"] != refused_wake or current["state"] != "queueing"
+            or not enabled(db, chat)):
+        return None  # An inbox read, newer wake, or opt-out may have superseded this wake.
+    # Both versions record the requested address separately from the resolved chat.
+    # A resolved name or a pinned named reply must stay with the original refusal.
+    exact = db.execute("SELECT m.id FROM message_wakes w JOIN messages m ON m.id=w.message_id "
+                       "JOIN message_routes r ON r.message_id=m.id "
+                       "WHERE w.wake_id=? AND w.coalesced=1 AND m.read_at IS NULL "
+                       "AND codex_session_key(r.requested_to)=? AND codex_session_key(m.recipient)=? "
+                       "ORDER BY m.created,m.id", (refused_wake, chat, chat)).fetchall()
+    if not exact:
+        return None
+    wake = str(uuid.uuid4())
+    db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,NULL)", (wake, chat, now, "queueing"))
+    db.executemany("UPDATE message_wakes SET wake_id=?,coalesced=? WHERE message_id=?",
+                   [(wake, index != 0, row["id"]) for index, row in enumerate(exact)])
+    return wake
+
+
+def complete_wake(db, wake, chat, *, requested_to, root):
+    try:
+        state, detail = run_wake(chat, requested_to=requested_to, root=root)
+    except Exception as exc:  # Never let a wake failure change the stored message.
+        state, detail = "uncertain", {"reason": "wake outcome unknown: " + str(exc)}
+    recover_exact = (state == "refused_retired" and detail.get("retired_name_only")
+                     and detail["queue_attempted"] is False)
+    with db:
+        if recover_exact:
+            db.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        followup = reserve_exact_followup(db, chat, wake, now) if recover_exact else None
+        db.execute("UPDATE wake_signals SET state=?,detail=? WHERE id=?",
+                   (state, json.dumps({**detail, "finished_at": now}), wake))
+    return followup
+
+
 def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, root):
     """Called after a send to a codex: chat stored the message with no live route."""
     if not enabled(db, chat):
@@ -464,13 +506,11 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
         wake = str(uuid.uuid4())
         db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,NULL)", (wake, chat, now, "queueing"))
         db.execute("INSERT INTO message_wakes VALUES (?,?,0)", (message_id, wake))
-    try:
-        state, detail = run_wake(chat, requested_to=requested_to, root=root)
-    except Exception as exc:  # Never let a wake failure change the stored message.
-        state, detail = "uncertain", {"reason": "wake outcome unknown: " + str(exc)}
-    with db:
-        db.execute("UPDATE wake_signals SET state=?,detail=? WHERE id=?",
-                   (state, json.dumps({**detail, "finished_at": time.time()}), wake))
+    followup = complete_wake(db, wake, chat, requested_to=requested_to, root=root)
+    if followup is not None:
+        # Only the owner of the refused wake can reserve this attempt. It uses
+        # the exact chat ID and rechecks ownership and retirement before queueing.
+        complete_wake(db, followup, chat, requested_to=chat, root=root)
     return wake
 
 
