@@ -1232,6 +1232,72 @@ mcp.serve(actor=sys.argv[2])
                 self.assertEqual({row["id"] for row in inbox if row["read_at"] is None}, {older_id, newer_id})
                 self.assertEqual([json.loads(line) for line in effects_path.read_text().splitlines()], expected)
 
+    def test_ownership_scan_rechecks_after_an_overlapping_queue_process(self):
+        alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
+        cases = (("queue rejection", False, False, "queued"),
+                 ("queued", False, False, "initial_skipped"),
+                 ("queue rejection", True, False, "queued"),
+                 ("queue rejection", False, True, "refused_owner"))
+        for outcome, settles_during_scan, terminal_owner, expected in cases:
+            with self.subTest(outcome=outcome, settles_during_scan=settles_during_scan, terminal_owner=terminal_owner), \
+                 tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), \
+                 Bridge() as bridge, patch.object(self, "bridge", bridge), ThreadPoolExecutor(max_workers=2) as workers:
+                root = Path(directory)
+                older_id, newer_id = str(uuid.uuid4()), str(uuid.uuid4())
+                rollout = root / "codex" / "sessions" / "2026" / "11" / "29" / f"rollout-fixture-{IDENT}.jsonl"
+                rollout.parent.mkdir(parents=True)
+                rollout.touch()
+                codex_wake.turn_on(bridge.db, C)
+                older = workers.submit(self.fixture_send, root, older_id, alternate, outcome=outcome,
+                                       gates="1,real-queue,queue-child")
+                new_gates = "1,waiting,real-queue,scan-queue"
+                if settles_during_scan:
+                    new_gates += ",owner-snapshot"
+                if terminal_owner:
+                    new_gates += ",terminal-owner"
+                release_queue = root / f"{older_id}.release-queue-child"
+                release_snapshot = root / f"{newer_id}.release-owner-snapshot"
+                try:
+                    self.wait_for_fixture_owner(root, older_id, 1, older)
+                    self.assertEqual(self.legacy_mcp(C, "inbox", unread=True), [])
+                    newer = workers.submit(self.fixture_send, root, newer_id, NAME, named=NAME, gates=new_gates)
+                    self.wait_for_fixture_owner(root, newer_id, 1, newer)
+                    old_wake, new_wake = (bridge.get(ident)["wake"] for ident in (older_id, newer_id))
+                    self.assertNotEqual(old_wake["id"], new_wake["id"])
+
+                    (root / f"{older_id}.release1").touch()
+                    self.wait_for_fixture_gate(root, older_id, "queue-child", older)
+                    (root / f"{newer_id}.release1").touch()
+                    if settles_during_scan:
+                        self.wait_for_fixture_gate(root, newer_id, "owner-snapshot", newer)
+                    else:
+                        self.wait_for_fixture_gate(root, newer_id, "waiting", newer)
+                        self.assertEqual(bridge.get(newer_id)["wake"]["state"], "queueing")
+                    release_queue.touch()
+                    first = older.result(timeout=10)["wake"]
+                    release_snapshot.touch()
+                    second = newer.result(timeout=10)["wake"]
+                finally:
+                    for release in (release_queue, release_snapshot, root / f"{older_id}.release1",
+                                    root / f"{newer_id}.release1"):
+                        release.touch()
+
+                self.assertEqual(first["state"], "queued" if outcome == "queued" else "failed", first)
+                self.assertEqual(second["state"], expected, second)
+                if terminal_owner:
+                    self.assertIn("process 900000", second["detail"]["reason"])
+                elif expected == "initial_skipped":
+                    self.assertEqual(second["detail"]["reason"], codex_wake.EARLIER_CHECKED)
+                effects = [[older_id, "queue"]]
+                if outcome == "queued":
+                    effects.append([older_id, "open"])
+                if expected == "queued":
+                    effects.extend([[newer_id, "queue"], [newer_id, "open"]])
+                self.assertEqual([json.loads(line) for line in (root / "queue-effects.jsonl").read_text().splitlines()],
+                                 effects)
+                inbox = self.fixture_mcp(root, C, "inbox", unread=True)
+                self.assertEqual({row["id"] for row in inbox if row["read_at"] is None}, {older_id, newer_id})
+
     def test_legacy_exact_sender_on_either_side_of_named_wake_skip(self):
         replacement = [{"id": OTHER, "runtime": "codex", "name_address": NAME, "surface": "shared-server"}]
         for late in (False, True):

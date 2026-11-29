@@ -30,7 +30,22 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
     gates = gates.split(",")
     owners = 0
     run_command = subprocess.run
+<<<<<<< HEAD
     binary = root / f"{message_id}.codex" if "real-queue" in gates else Path("/fixture/codex")
+=======
+    scan_ownership = wake.ownership
+    listed = {}
+
+    def hold(point, release):
+        (root / f"{message_id}.{point}").touch()
+        release = root / f"{message_id}.{release}"
+        deadline = time.monotonic() + 10
+        while not release.exists():
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"fixture did not release {point} gate")
+
+            time.sleep(0.005)
+>>>>>>> f4c92b2 (Recheck Codex ownership after an overlapping queue)
 
     def ownership(ident):
         nonlocal owners
@@ -43,6 +58,8 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
             os.kill(os.getpid(), signal.SIGKILL)
         if outcome == "refusal":
             raise wake.NotWoken("refused_uncertain", "fixture could not verify ownership")
+        if "scan-queue" in gates:
+            return scan_ownership(ident)
         return {"app": "/Fixture/ChatGPT.app"}
 
     def no_route(*args, **kwargs):
@@ -53,9 +70,31 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
 
     def command(argv, **kwargs):
         ident = chat.split(":", 1)[1]
+<<<<<<< HEAD
         if argv[0] == sys.executable and "preclaim" in gates:
             # Pause in the spawned child before entering the actual launcher.
             argv = [*argv[:3], __file__, "--preclaim", message_id, *argv[3:]]
+=======
+        if "scan-queue" in gates:
+            if argv[0] == "/usr/sbin/lsof":
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            if argv == ["/bin/ps", "-axww", "-o", "pid=,ppid=,command="]:
+                listed.clear()
+                for path in root.glob("*.queue-child"):
+                    pid, parent = path.read_text().split()
+                    listed[pid] = (parent, "/bin/sh", f"/bin/sh {path.with_suffix('.codex')} queue --thread {ident}")
+                if "terminal-owner" in gates:
+                    listed["900000"] = ("1", "/fixture/codex", f"/fixture/codex resume {ident}")
+                if owners == 1 and "owner-snapshot" in gates:
+                    hold("owner-snapshot", "release-owner-snapshot")
+                rows = ["1 0 /sbin/launchd", *(f"{pid} {parent} {args}" for pid, (parent, _, args) in listed.items())]
+                return subprocess.CompletedProcess(argv, 0, "\n".join(rows), "")
+            if argv[:3] == ["/bin/ps", "-o", "ppid=,comm="]:
+                if owners == 1 and "owner-snapshot" in gates:
+                    return subprocess.CompletedProcess(argv, 1, "", "")
+                parent, executable, _ = listed[argv[-1]]
+                return subprocess.CompletedProcess(argv, 0, f"{parent} {executable}\n", "")
+>>>>>>> f4c92b2 (Recheck Codex ownership after an overlapping queue)
         if argv[0] in (sys.executable, "/bin/ps"):
             return run_command(argv, **kwargs)
         if "real-queue" in gates and argv[0] == str(binary):
@@ -83,6 +122,8 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
         [{"id": chat, "runtime": "codex", "name_address": named, "surface": "shared-server"}] if named else [])
     native.receive_route = lambda sender: {"session_id": sender, "status": "available"}
     native.send_codex = no_route
+    if "scan-queue" in gates:
+        native.codex_desktop_app = lambda: {"path": "/Fixture/ChatGPT.app"}
     wake.platform.system = lambda: "Darwin"
     if "real-queue" in gates and outcome != "missing binary":
         effect = shlex.quote(json.dumps([message_id, "queue"]))
@@ -115,6 +156,28 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
                 (root / f"{message_id}.waiting").touch()
             wait_for_queue(db, ident, deadline)
 
+<<<<<<< HEAD
+=======
+        if "real-queue" in gates:
+            binary = root / f"{message_id}.codex"
+            if outcome != "missing binary":
+                effect = shlex.quote(json.dumps([message_id, "queue"]))
+                effects = shlex.quote(str(root / "queue-effects.jsonl"))
+                confirmation = shlex.quote(f"Queued message {message_id}")
+                ending = {"unconfirmed queue": "", "queue rejection": "exit 2\n", "queue killed": "kill -KILL $$\n",
+                          "queue error with confirmation": f"printf '%s\\n' {confirmation} >&2\nexit 2\n"}
+                gate = ""
+                if "queue-child" in gates:
+                    running = shlex.quote(str(root / f"{message_id}.queue-child"))
+                    release = shlex.quote(str(root / f"{message_id}.release-queue-child"))
+                    gate = (f"printf '%s %s\\n' \"$$\" \"$PPID\" > {running}.tmp\n"
+                            f"mv {running}.tmp {running}\n"
+                            f"while [ ! -e {release} ]; do sleep 0.01; done\nrm {running}\n")
+                binary.write_text(f"#!/bin/sh\nprintf '%s\\n' {effect} >> {effects}\n"
+                                  + gate + ending.get(outcome, f"printf '%s\\n' {confirmation}\n"))
+                binary.chmod(0o700)
+            wake.queue_binary = lambda: str(binary)
+>>>>>>> f4c92b2 (Recheck Codex ownership after an overlapping queue)
         wake._launch_queue = launch
         wake._wait_for_queue = wait
 

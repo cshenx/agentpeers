@@ -549,6 +549,31 @@ def _wait_for_queue(db, wake, deadline):
         time.sleep(0.05)
 
 
+def _queue_during_ownership_check(db, chat, since, rechecked):
+    # An AgentPeers queue command names this chat in ps. A refusal during its
+    # lifetime needs a fresh scan after the outcome, even if the command exited
+    # and its launch row was removed while the first scan was in progress.
+    rows = db.execute("SELECT s.id,s.state,s.detail FROM wake_signals s "
+                      "JOIN wake_queue_checks q ON q.wake_id=s.id "
+                      "LEFT JOIN wake_queue_launches l ON l.wake_id=s.id "
+                      "WHERE s.chat=? AND q.checked_at IS NOT NULL AND "
+                      "(s.state!='queueing' OR (l.started=1 AND l.error IS NULL))", (chat,))
+    for row in rows:
+        if row["id"] in rechecked:
+            continue
+        if row["state"] == "queueing":
+            return row["id"]
+        try:
+            detail = json.loads(row["detail"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(detail, dict) and detail.get("queue_attempted") is True:
+            finished = detail.get("finished_at")
+            if isinstance(finished, (int, float)) and finished >= since:
+                return row["id"]
+    return None
+
+
 def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), wait=True):
     """Check the work already attached to a reservation in the caller's transaction."""
     if not enabled(db, chat):
@@ -803,7 +828,9 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
         skipped = outcome
         return skipped
 
+    rechecked_queues = {wake}
     while True:
+        checking_since = time.time()
         try:
             state, detail = run_wake(chat, requested_to=requested_to, root=root,
                                      queue=lambda argv, env: _launch_queue(db, root, wake, argv, env),
@@ -814,6 +841,15 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
             continue
         except Exception as exc:  # Never let a wake failure change the stored message.
             state, detail = "uncertain", {"reason": "wake outcome unknown: " + str(exc)}
+        if state in ("refused_owner", "refused_uncertain") and can_wait():
+            try:
+                other = _queue_during_ownership_check(db, chat, checking_since, rechecked_queues)
+            except sqlite3.Error:
+                break  # Keep the refusal if overlap could not be verified.
+            if other is not None:
+                rechecked_queues.add(other)
+                await_competitor(other)
+                continue
         break
     if skipped is not None:
         return None
