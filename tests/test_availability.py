@@ -162,6 +162,30 @@ class AvailabilityJourney(unittest.TestCase):
             self.assertNotIn('exact_candidate_id', named['detail']['route_failure'])
             self.assertEqual(desktop.call_count, 2)
 
+    def test_first_stored_page_verifies_exact_receipt_before_later_timeout(self):
+        thread = {'id': C.split(':')[1]}
+        timeout = native.Unavailable('fixture page timed out', code='codex_discovery_timeout')
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.dict(os.environ, {'AGENTPEERS_HOME': folder, 'AGENTPEERS_WAKE': 'off'}), \
+             patch.object(native, 'receive_route', return_value={'status': 'available'}), \
+             patch.object(native, 'send_codex', side_effect=self.missing_owner()), \
+             patch.object(native, 'AppServer') as stored, patch.object(native, 'SharedServer') as shared, \
+             Bridge() as bridge:
+            server = stored.return_value
+            rpc = server.__enter__.return_value.call
+            page = {'data': [thread], 'nextCursor': 'page2'}
+            rpc.side_effect = [page, timeout, page, timeout]
+
+            sent = bridge.send(A, C, 'hello', 'test only')
+
+            self.assertEqual(sent['transport_status'], 'unavailable')
+            self.assertTrue(sent['local_recipient_verified'])
+            self.assertTrue(bridge.get(sent['id'])['local_recipient_verified'])
+            rpc.assert_called_once_with('thread/list', {'limit': 100, 'archived': False})
+            stored.assert_called_once()
+            server.__exit__.assert_called_once_with(None, None, None)
+            shared.assert_not_called()
+
     def test_exact_id_without_local_evidence_is_saved_without_claiming_recipient(self):
         other_codex = 'codex:' + str(uuid.uuid4())
         cases = ((A, []), (C, [{'id': other_codex}]), (C, native.Unavailable('discovery timed out')))

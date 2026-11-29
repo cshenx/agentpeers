@@ -245,7 +245,8 @@ def send_codex(destination, envelope, *, before_effect=None):
                              "shared_target_loaded": shared_target_loaded}) from exc
 
 
-def stored_codex_sessions(budget):
+def stored_codex_sessions(budget, *, exact_id=None):
+    """Return one exact match as soon as found, or the complete stored listing."""
     rows, seen = [], set()
     # Initialization and all pages share one budget; a slow server cannot add
     # a full timeout for every page. A retry uses a fresh read-only process.
@@ -256,7 +257,12 @@ def stored_codex_sessions(budget):
             if cursor:
                 params["cursor"] = cursor
             result = client.call("thread/list", params)
-            rows.extend(result.get("data", []))
+            page = result.get("data", [])
+            if exact_id is not None:
+                for row in page:
+                    if "codex:" + row["id"] == exact_id:
+                        return [row]
+            rows.extend(page)
             cursor = result.get("nextCursor")
             if not cursor:
                 break
@@ -278,7 +284,7 @@ def codex_sessions(*, exact_id=None):
     """List the complete inventory, or look for evidence of one exact ID."""
     for attempt, budget in enumerate(DISCOVERY_BUDGETS, 1):
         try:
-            rows = stored_codex_sessions(budget)
+            rows = stored_codex_sessions(budget, exact_id=exact_id)
             break
         except Unavailable as exc:
             if exc.diagnostics.get("code") != "codex_discovery_timeout":
