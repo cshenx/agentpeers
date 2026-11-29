@@ -526,9 +526,12 @@ class Bridge:
             check_recipient(recipient)
         except ValueError as exc:
             return refuse_unassigned(exc)
-        # Older readers match the stored exact address literally. Keep its
-        # spelling here and use the canonical recipient for native delivery and wake.
+        # Older readers match mailbox addresses literally. Keep the supplied
+        # spelling for exact sends and the original sender's spelling for named
+        # replies to the same session. Transport and wake use the canonical ID.
         mailbox_recipient = recipient if by_name else requested_to
+        if by_name and original and codex_session_key(original["sender"]) == recipient:
+            mailbox_recipient = original["sender"]
         with self.db:
             observed = json.dumps({"local_recipient_verified": True}) if local_recipient_verified else None
             self.db.execute("UPDATE messages SET recipient=?,detail=? WHERE id=?", (mailbox_recipient, observed, ident))

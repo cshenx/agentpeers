@@ -4,7 +4,7 @@ import tempfile
 import unittest
 import uuid
 from contextlib import contextmanager
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from agentpeers import native
 from agentpeers.core import Bridge
@@ -206,6 +206,69 @@ class NamedJourney(unittest.TestCase):
         self.assertEqual(envelope['to_name'], 'reviewer')
         self.assertEqual(envelope['from_name'], 'builder')
         self.assertIsNone(row['read_by'])
+
+    def test_named_reply_keeps_original_spelling_when_live_send_fails(self):
+        sender = 'codex:' + uuid.UUID(C[6:]).hex.upper()
+        request = self.bridge.send(sender, 'reviewer', 'check', SCOPE, decision_id='fixture decision')
+        self.assertEqual(request['sender_name'], 'builder')
+        submit = self.mocks[2]
+        submit.side_effect = native.Unavailable('fixture route vanished at send time', code='desktop_owner_missing')
+        with patch('agentpeers.core.codex_wake.after_unavailable') as wake:
+            reply = dispatch('reply', {'id': request['id'], 'message': 'done'}, actor=A)
+            wake.assert_called_once_with(ANY, reply['id'], C, 'none', request['id'],
+                                         requested_to='builder', root=self.bridge.root)
+
+        submit.assert_called_once()
+        target, envelope = submit.call_args.args
+        self.assertEqual(target['id'], C)
+        self.assertEqual(envelope['to'], C)
+        self.assertEqual(envelope['to_name'], 'builder')
+        self.assertEqual(reply['recipient_name'], 'builder')
+        self.assertEqual(reply['requested_to'], 'builder')
+        self.assertEqual(reply['reply_to'], request['id'])
+        self.assertEqual(reply['scope'], SCOPE)
+        self.assertEqual(reply['decision_id'], 'fixture decision')
+        self.assertEqual(reply['replacement'], {})
+        self.assertTrue(reply['mailbox_available'])
+        self.assertEqual(reply['transport_status'], 'unavailable')
+        self.assertEqual(reply['detail']['route_failure']['code'], 'desktop_owner_missing')
+        self.assertIsNone(reply['read_at'])
+        # 0.11.4 compares the stored recipient literally, including when it cannot resolve a name.
+        stored = self.bridge.db.execute('SELECT recipient FROM messages WHERE id=?', (reply['id'],)).fetchone()
+        self.assertEqual(stored['recipient'], sender)
+
+        self.codex[:] = []
+        for actor in (sender, C):
+            with self.subTest(actor=actor):
+                self.assertEqual([row['id'] for row in self.bridge.inbox(actor, unread=True)], [reply['id']])
+
+        self.codex[:] = [session(C2, 'builder')]
+        wrong_runtime = 'claude:' + C[6:]
+        self.assertEqual(self.bridge.inbox(wrong_runtime), [])
+        with self.assertRaisesRegex(ValueError, 'only the addressed session'):
+            self.bridge.ack(reply['id'], wrong_runtime)
+        self.assertEqual([row['id'] for row in self.bridge.inbox(C2, unread=True)], [reply['id']])
+        read = self.bridge.ack(reply['id'], sender)
+        self.assertEqual(read['read_by'], sender)
+        self.assertEqual(read['delivery'], 'read')
+        self.assertEqual(read['transport_status'], 'unavailable')
+        self.assertEqual(read['replacement'], {})
+
+    def test_named_reply_uses_resolved_mailbox_for_a_new_codex_uuid(self):
+        sender = 'codex:' + uuid.UUID(C[6:]).hex
+        request = self.bridge.send(sender, 'reviewer', 'check', SCOPE)
+        self.codex[:] = [session(C2, 'builder')]
+        reply = self.bridge.reply(request['id'], A, 'done')
+
+        self.assertEqual(reply['recipient'], C2)
+        self.assertEqual(reply['recipient_name'], 'builder')
+        self.assertEqual(reply['replacement']['recipient'], {
+            'name': 'builder', 'previous_session': sender, 'current_session': C2})
+        self.assertEqual(self.mocks[2].call_args.args[0]['id'], C2)
+        self.assertEqual(self.bridge.inbox(sender), [])
+        with self.assertRaisesRegex(ValueError, 'only the addressed session'):
+            self.bridge.ack(reply['id'], sender)
+        self.assertEqual(self.bridge.ack(reply['id'], C2)['read_by'], C2)
 
     def test_reply_follows_sender_name_across_runtime_replacement(self):
         row = self.bridge.send(C, 'reviewer', 'check', SCOPE)
