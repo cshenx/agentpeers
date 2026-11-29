@@ -298,11 +298,18 @@ def _record_collected_messages(db, message_ids):
 
 
 def outstanding(db, chat, now):
-    """Return the newest wake if a new message can share it."""
-    row = db.execute("SELECT * FROM wake_signals WHERE chat=? ORDER BY created DESC, rowid DESC LIMIT 1",
-                     (chat,)).fetchone()
+    """Find a shareable wake and close a dead reservation in the caller's write transaction."""
+    row = db.execute("SELECT s.*,l.sender_pid,l.started,l.error FROM wake_signals s "
+                     "LEFT JOIN wake_queue_launches l ON l.wake_id=s.id "
+                     "WHERE s.chat=? ORDER BY s.created DESC,s.rowid DESC LIMIT 1", (chat,)).fetchone()
     if row is None or now - row["created"] > COALESCE_SECONDS:
         return None
+    if row["state"] == "queueing":
+        if row["error"]:
+            return None
+        if not row["started"] and row["sender_pid"] is not None and not _sender_running(row["sender_pid"]):
+            _cancel_unclaimed_wake(db, row["id"], now)
+            return None
     if row["state"] not in OUTSTANDING:
         detail = json.loads(row["detail"]) if row["detail"] else {}
         if wake_outcome(row["state"], detail) != "link_uncertain":
@@ -477,6 +484,7 @@ def _reserve_wake(db, chat, now):
     wake = str(uuid.uuid4())
     db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,NULL)", (wake, chat, now, "queueing"))
     db.execute("INSERT INTO wake_queue_checks(wake_id) VALUES (?)", (wake,))
+    db.execute("INSERT INTO wake_queue_launches(wake_id,sender_pid) VALUES (?,?)", (wake, os.getpid()))
     return wake
 
 
@@ -485,13 +493,29 @@ class _WaitForQueue(Exception):
 
 
 def _sender_running(pid):
+    if pid == os.getpid():
+        return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
-        pass  # A reused PID is treated conservatively.
-    return True
+        return True
+    # A killed sender can still have a PID while its parent has yet to reap it.
+    try:
+        status = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "state="],
+                                capture_output=True, text=True, timeout=0.25)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return status.returncode != 0 or not status.stdout.strip().startswith("Z")
+
+
+def _cancel_unclaimed_wake(db, wake, now):
+    # The caller holds the write lock that a launcher would need to claim the wake.
+    db.execute("DELETE FROM wake_queue_launches WHERE wake_id=?", (wake,))
+    detail = {"queue_attempted": False, "link_attempted": False, "finished_at": now,
+              "reason": "the sender exited before launching the Codex CLI"}
+    db.execute("UPDATE wake_signals SET state='failed',detail=? WHERE id=?", (json.dumps(detail), wake))
 
 
 def _queue_conflict(db, candidates, reason, now):
@@ -507,13 +531,7 @@ def _queue_conflict(db, candidates, reason, now):
         if row["sender_pid"] is not None and not _sender_running(row["sender_pid"]):
             if row["started"]:
                 return QUEUE_UNRESOLVED, None
-            # Cancel the dead sender's decision in the same write transaction
-            # in which a launcher would claim it. A late child cannot execute.
-            db.execute("DELETE FROM wake_queue_launches WHERE wake_id=?", (row["id"],))
-            detail = {"queue_attempted": False, "link_attempted": False, "finished_at": now,
-                      "reason": "the sender exited before launching the Codex CLI"}
-            db.execute("UPDATE wake_signals SET state='failed',detail=? WHERE id=?",
-                       (json.dumps(detail), row["id"]))
+            _cancel_unclaimed_wake(db, row["id"], now)
             continue
         pending = row["id"]
     return None, pending
@@ -754,9 +772,8 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
             reason = _pending_wake_ineligibility(db, chat, wake, now, retired=retired, wait=can_wait())
             collected = _collected_message_ids(db, wake)
             if reason is None:
-                # The launcher claims this decision separately before it can exec.
+                # Publish the decision so the launcher can claim it before exec.
                 db.execute("UPDATE wake_queue_checks SET checked_at=? WHERE wake_id=?", (now, wake))
-                db.execute("INSERT INTO wake_queue_launches(wake_id,sender_pid) VALUES (?,?)", (wake, os.getpid()))
                 return None  # Release the transaction before invoking the queue.
             flag = "followup_skipped" if is_followup else "initial_skipped"
             outcome = {**detail, flag: True, "reason": reason}

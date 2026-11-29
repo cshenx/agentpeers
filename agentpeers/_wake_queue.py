@@ -11,7 +11,9 @@ def main(path, wake):
     command = json.load(sys.stdin)
     uri = Path(path).absolute().as_uri() + "?mode=rw"
     with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db, db:
-        claim = db.execute("UPDATE wake_queue_launches SET started=1 WHERE wake_id=? AND started=0", (wake,))
+        claim = db.execute("UPDATE wake_queue_launches SET started=1 WHERE wake_id=? AND started=0 "
+                           "AND EXISTS (SELECT 1 FROM wake_queue_checks WHERE wake_id=? AND checked_at IS NOT NULL)",
+                           (wake, wake))
         if not claim.rowcount:
             return 1
     try:

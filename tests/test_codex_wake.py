@@ -58,7 +58,7 @@ def fake_launch(db, root, wake, command, env):
 
 
 class Fake:
-    """Stands in for subprocess.run: records argv, answers codex queue and open, refuses anything else."""
+    """Stub codex queue and open while allowing real sender liveness checks."""
 
     def __init__(self, queue=0, opened=0, queue_out=None, queue_error=None, open_error=None):
         self.calls, self.queue, self.opened, self.queue_error = [], queue, opened, queue_error
@@ -66,6 +66,8 @@ class Fake:
         self.open_error = open_error
 
     def __call__(self, argv, **kwargs):
+        if argv[:2] == ["/bin/ps", "-p"] and argv[3:] == ["-o", "state="]:
+            return run_process(argv, **kwargs)
         self.calls.append(list(argv))
         if argv[1:3] == ["queue", "--thread"]:
             if self.queue_error:
@@ -930,6 +932,69 @@ mcp.serve(actor=sys.argv[2])
                 effects = (root / "queue-effects.jsonl").read_text().splitlines()
                 self.assertEqual([json.loads(line) for line in effects], [[winner, "queue"], [winner, "open"]])
 
+    def test_later_send_recovers_a_dead_sender_only_with_prelaunch_evidence(self):
+        alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
+        cases = (("kill at ownership", "owner1", False, True),
+                 ("kill before launch", "prelaunch", False, True),
+                 ("kill after launch", "opening", False, False),
+                 ("kill at ownership", "owner1", True, False))
+        for outcome, gate, legacy, recover in cases:
+            with self.subTest(outcome=outcome, legacy=legacy), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 ThreadPoolExecutor(max_workers=1) as worker:
+                root = Path(directory)
+                older_id, newer_id = str(uuid.uuid4()), str(uuid.uuid4())
+                address = C if legacy else alternate
+                codex_wake.turn_on(bridge.db, C)
+                ownership = gate == "owner1"
+                older = worker.submit(self.fixture_send, root, older_id, address, legacy=legacy,
+                                      outcome=outcome, gates="real-queue," + ("1" if ownership else gate))
+                release = "release1" if ownership else f"release-{gate}"
+                try:
+                    self.wait_for_fixture_gate(root, older_id, gate, older)
+                    reserved = bridge.get(older_id)["wake"]
+                    self.assertEqual(reserved["state"], "queueing")
+                    if ownership and not legacy:
+                        # A reservation alone does not authorize the launcher to run the CLI.
+                        premature = run_process(
+                            [sys.executable, "-I", "-B", str(ROOT / "agentpeers" / "_wake_queue.py"),
+                             str(root / "messages.sqlite3"), reserved["id"]],
+                            input=json.dumps([str(root / f"{older_id}.codex"), "queue"]),
+                            text=True, capture_output=True, timeout=5)
+                        self.assertEqual(premature.returncode, 1, premature.stderr)
+                finally:
+                    (root / f"{older_id}.{release}").touch()
+                with self.assertRaises(subprocess.CalledProcessError) as exited:
+                    older.result(timeout=10)
+                self.assertEqual(exited.exception.returncode, -signal.SIGKILL)
+
+                newer = self.fixture_send(root, newer_id, address, gates="real-queue")
+                earlier = bridge.get(older_id)
+                old_wake, new_wake = earlier["wake"], newer["wake"]
+                self.assertEqual(old_wake["id"], reserved["id"])
+                if recover:
+                    self.assertEqual(old_wake["state"], "failed")
+                    self.assertIs(old_wake["detail"]["queue_attempted"], False)
+                    self.assertIs(old_wake["detail"]["link_attempted"], False)
+                    self.assertEqual(new_wake["state"], "queued")
+                    self.assertNotEqual(new_wake["id"], old_wake["id"])
+                    self.assertFalse(new_wake["coalesced"])
+                    expected = [[newer_id, "queue"], [newer_id, "open"]]
+                else:
+                    self.assertEqual(old_wake["state"], "queueing")
+                    self.assertEqual((new_wake["id"], new_wake["state"], new_wake["coalesced"]),
+                                     (old_wake["id"], "queueing", True))
+                    expected = [] if legacy else [[older_id, "queue"]]
+                path = root / "queue-effects.jsonl"
+                effects = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+                self.assertEqual(effects, expected)
+                for sent in (earlier, newer):
+                    retry = self.fixture_send(root, sent["id"], address)
+                    self.assertTrue(retry["reused_id"])
+                    self.assertEqual(retry["wake"], sent["wake"])
+                inbox = self.fixture_mcp(root, C, "inbox", unread=True)
+                self.assertEqual({row["id"] for row in inbox if row["read_at"] is None}, {older_id, newer_id})
+
     def test_overlapping_current_wakes_wait_for_the_launch_outcome(self):
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
         cases = (("missing binary", True, "failed"), ("missing binary", False, "failed"),
@@ -961,7 +1026,8 @@ mcp.serve(actor=sys.argv[2])
                     (root / f"{older_id}.release1").touch()
                     self.wait_for_fixture_gate(root, older_id, first, older)
                     (checked_at, started), = bridge.db.execute(
-                        "SELECT checked_at,started FROM wake_queue_checks JOIN wake_queue_launches USING(wake_id)")
+                        "SELECT checked_at,started FROM wake_queue_checks JOIN wake_queue_launches USING(wake_id) "
+                        "WHERE wake_id=?", (old_wake["id"],))
                     self.assertGreaterEqual(checked_at, new_wake["queued_at"])
                     self.assertEqual(started, outcome == "kill after launch")
                     if terminal != first:

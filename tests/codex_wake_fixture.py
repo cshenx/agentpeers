@@ -37,6 +37,8 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
         gate = str(owners)
         if gate in gates:
             hold(f"owner{gate}", f"release{gate}")
+        if outcome == "kill at ownership":
+            os.kill(os.getpid(), signal.SIGKILL)
         if outcome == "refusal":
             raise wake.NotWoken("refused_uncertain", "fixture could not verify ownership")
         return {"app": "/Fixture/ChatGPT.app"}
@@ -49,7 +51,7 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
 
     def command(argv, **kwargs):
         ident = chat.split(":", 1)[1]
-        if argv[0] == sys.executable:
+        if argv[0] in (sys.executable, "/bin/ps"):
             return run_command(argv, **kwargs)
         if argv[0] == "/usr/bin/open" and "opening" in gates:
             hold("opening", "release-opening")
