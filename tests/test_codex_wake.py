@@ -303,7 +303,8 @@ class WakeOnSend(Base):
         sessions = [{"id": C, "runtime": "codex", "name_address": name, "surface": "shared-server"}]
         self.set_retirement_registry([{"retired": name, "replacement": OTHER}])
         fake = Fake()
-        with patch.object(native, "codex_sessions", return_value=sessions):
+        with patch.object(native, "codex_sessions", return_value=sessions), \
+             patch.object(native, "claude_sessions", return_value=[]):
             active = self.send(fake)
         self.assertEqual(active["wake"]["state"], "queued")
         self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
