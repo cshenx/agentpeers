@@ -114,7 +114,7 @@ class NamedJourney(unittest.TestCase):
                      patch.object(codex_wake, 'run_wake', return_value=('queued', {})) as wake:
                     reply = dispatch('reply', {'id': request['id'], 'message': 'done'}, actor=A)
                     socket.connect.assert_called_once()
-                    wake.assert_called_once_with(C, root=self.bridge.root)
+                    wake.assert_called_once_with(C, requested_to='builder', root=self.bridge.root)
 
                 self.assertEqual(reply['requested_to'], 'builder')
                 self.assertEqual(reply['recipient'], C)

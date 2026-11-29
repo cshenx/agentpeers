@@ -364,7 +364,7 @@ def ownership(ident):
     return {"app": app["path"], "rollout_held_by_app": [int(p) for p in holders], "app_processes": owners}
 
 
-def run_wake(chat, *, root):
+def run_wake(chat, *, requested_to, root):
     """Check ownership and retirement, queue WAKE_TEXT, then open the wake link. Never retry.
 
     Every refusal happens before the queue. Nothing runs between the queue and
@@ -386,7 +386,7 @@ def run_wake(chat, *, root):
         retired = retired_routes(root)
     except ValueError as exc:
         return "refused_retirement_unverified", {**detail, "reason": str(exc)}
-    if route_key(chat) in retired:
+    if route_key(requested_to) in retired or route_key(chat) in retired:
         return "refused_retired", {**detail, "reason": "The destination chat is retired."}
     detail.update(queue_attempted=True, codex=binary)
     try:
@@ -415,7 +415,7 @@ def run_wake(chat, *, root):
     return "queued", detail
 
 
-def after_unavailable(db, message_id, chat, expects, reply_to, *, root):
+def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, root):
     """Called after a send to a codex: chat stored the message with no live route."""
     if not enabled(db, chat):
         return None
@@ -434,7 +434,7 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, root):
         db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,NULL)", (wake, chat, now, "queueing"))
         db.execute("INSERT INTO message_wakes VALUES (?,?,0)", (message_id, wake))
     try:
-        state, detail = run_wake(chat, root=root)
+        state, detail = run_wake(chat, requested_to=requested_to, root=root)
     except Exception as exc:  # Never let a wake failure change the stored message.
         state, detail = "uncertain", {"reason": "wake outcome unknown: " + str(exc)}
     with db:

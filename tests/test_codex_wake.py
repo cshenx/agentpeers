@@ -254,33 +254,54 @@ class WakeOnSend(Base):
         root = Path(self.folder.name)
         roster = root / "roster.json"
         self.set_retirement_registry({"roster_file": str(roster)})
+        name = "fixture-builder"
+        sessions = [{"id": C, "runtime": "codex", "name_address": name, "surface": "shared-server"}]
+        retired_chat = json.dumps([{"retired": C, "replacement": OTHER}])
+        retired_name = json.dumps([{"retired": name, "replacement": OTHER}])
         cases = [
-            (json.dumps([{"retired": C, "replacement": OTHER}]), "refused_retired"),
-            ("{", "refused_retirement_unverified"),
+            (C, retired_chat, "refused_retired"),
+            (name, retired_chat, "refused_retired"),
+            (C, "{", "refused_retirement_unverified"),
+            (name, retired_name, "refused_retired"),
         ]
-        for contents, state in cases:
-            with self.subTest(state=state):
+        for address, contents, state in cases:
+            with self.subTest(address=address, roster=contents):
                 roster.write_text("[]")
                 update = root / "next.json"
                 update.write_text(contents)
 
                 def owner(ident):
+                    # Replace the active roster during ownership, after the send's earlier checks.
                     update.replace(roster)
                     return {"app": APP}
 
                 fake = Fake()
-                with patch.object(codex_wake, "ownership", side_effect=owner):
-                    message = self.send(fake)
+                with patch.object(codex_wake, "ownership", side_effect=owner) as ownership, \
+                     patch.object(native, "codex_sessions", return_value=sessions), \
+                     patch.object(native, "claude_sessions", return_value=[]):
+                    message = self.send(fake, to=address)
+                    self.assertEqual(message["wake"]["state"], state)
+                    roster.write_text("[]")
+                    reused = self.send(fake, to=address, ident=message["id"])
+                ownership.assert_called_once_with(IDENT)
                 self.assertEqual(fake.calls, [])
-                self.assertEqual(message["wake"]["state"], state)
                 self.assertFalse(message["wake"]["detail"]["queue_attempted"])
                 self.assertFalse(message["wake"]["detail"]["link_attempted"])
                 self.assertTrue(message["mailbox_available"])
+                self.assertIsNone(message["read_at"])
+                self.assertEqual((message["requested_to"], message["recipient"]), (address, C))
+                self.assertEqual(message["wake"]["chat"], C)
                 self.assertTrue(codex_wake.enabled(self.bridge.db, C))
+                self.assertTrue(reused["reused_id"])
+                self.assertEqual(reused["wake"], message["wake"])
 
-        roster.write_text("[]")
+    def test_retired_name_does_not_block_exact_id_wake(self):
+        name = "fixture-builder"
+        sessions = [{"id": C, "runtime": "codex", "name_address": name, "surface": "shared-server"}]
+        self.set_retirement_registry([{"retired": name, "replacement": OTHER}])
         fake = Fake()
-        active = self.send(fake)
+        with patch.object(native, "codex_sessions", return_value=sessions):
+            active = self.send(fake)
         self.assertEqual(active["wake"]["state"], "queued")
         self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
 
