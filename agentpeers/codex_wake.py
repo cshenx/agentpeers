@@ -107,6 +107,8 @@ def setup(db):
         message_id TEXT PRIMARY KEY, wake_id TEXT NOT NULL, coalesced INTEGER NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS wake_held (message_id TEXT PRIMARY KEY)""")
     db.execute("""CREATE TABLE IF NOT EXISTS inbox_reads (chat TEXT PRIMARY KEY, read_at REAL NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS codex_inbox_reads (chat TEXT PRIMARY KEY, read_at REAL NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS wake_joins (message_id TEXT PRIMARY KEY, joined_at REAL NOT NULL)""")
     # Earlier 0.11.5 builds used a state that 0.11.4 senders cannot coalesce.
     if db.execute("SELECT 1 FROM wake_signals WHERE state='link_uncertain' LIMIT 1").fetchone():
         db.execute("UPDATE wake_signals SET state='uncertain' WHERE state='link_uncertain'")
@@ -212,9 +214,15 @@ def annotate(sessions):
 
 
 def record_inbox_read(db, chat):
-    """Inside the caller's transaction: the chat has collected every unread message saved before now."""
+    """Record collection in the same write transaction as the inbox selection."""
+    now = time.time()
+    # Keep the legacy watermark for old senders. They also write it, so even a
+    # canonical key there cannot prove that the read included other spellings.
     db.execute("INSERT INTO inbox_reads VALUES (?,?) ON CONFLICT(chat) DO UPDATE SET read_at=excluded.read_at",
-               (chat, time.time()))
+               (chat, now))
+    if chat.startswith("codex:"):
+        db.execute("INSERT INTO codex_inbox_reads VALUES (?,?) ON CONFLICT(chat) DO UPDATE SET read_at=excluded.read_at",
+                   (chat, now))
 
 
 def wake_outcome(state, detail):
@@ -235,11 +243,31 @@ def wake_outcome(state, detail):
     return state
 
 
+def _uncollected_messages(db, wake, *, exact_chat=None):
+    # A legacy read covers the literal mailbox spelling. Use the join time for
+    # followers because a partial read can precede a later coalesced send, even
+    # if that sender reserved its message ID before the read.
+    query = ("SELECT m.id FROM message_wakes w JOIN messages m ON m.id=w.message_id "
+             "JOIN wake_signals s ON s.id=w.wake_id "
+             "LEFT JOIN wake_joins j ON j.message_id=m.id "
+             "LEFT JOIN inbox_reads r ON r.chat=m.recipient "
+             "WHERE w.wake_id=? AND m.read_at IS NULL "
+             "AND (r.read_at IS NULL OR r.read_at < max(s.created,m.created,coalesce(j.joined_at,s.created)))")
+    if exact_chat is None:
+        return db.execute(query + " LIMIT 1", (wake,))
+    # Both versions keep the requested address separate from the resolved chat.
+    # A resolved name or a pinned named reply stays with the original refusal.
+    return db.execute(query + " AND w.coalesced=1 AND codex_session_key(m.recipient)=? "
+                      "AND EXISTS (SELECT 1 FROM message_routes mr WHERE mr.message_id=m.id "
+                      "AND codex_session_key(mr.requested_to)=?) ORDER BY m.created,m.id",
+                      (wake, exact_chat, exact_chat))
+
+
 def outstanding(db, chat, now):
     """The newest wake that a message saved for this chat can share, or None.
 
-    A wake stops covering new messages once its chat reads its inbox (it may
-    already be past that read), once every message it covers is read, or after
+    A wake stops covering new messages after an all-equivalent inbox read,
+    once every associated message is collected or acknowledged, or after
     COALESCE_SECONDS. A failed wake or a failed app link never covers them.
     """
     row = _latest_wake(db, chat)
@@ -257,14 +285,13 @@ def _outstanding_ineligibility(db, chat, row, now):
         detail = json.loads(row["detail"]) if row["detail"] else {}
         if wake_outcome(row["state"], detail) != "link_uncertain":
             return "the wake reservation is no longer active"
-    # Older clients still write inbox reads under the chat's literal UUID spelling.
-    read_at = db.execute("SELECT MAX(read_at) FROM inbox_reads WHERE codex_session_key(chat)=?",
-                         (chat,)).fetchone()[0]
-    if read_at is not None and read_at >= row["created"]:
+    if db.execute("SELECT 1 FROM codex_inbox_reads WHERE chat=? AND read_at>=?", (chat, row["created"])).fetchone():
         return "the recipient collected its inbox before queueing"
+    if _uncollected_messages(db, row["id"]).fetchone():
+        return None
     unread = db.execute("SELECT 1 FROM message_wakes w JOIN messages m ON m.id=w.message_id "
                         "WHERE w.wake_id=? AND m.read_at IS NULL LIMIT 1", (row["id"],)).fetchone()
-    return None if unread else "no unread messages remained for this wake"
+    return "the recipient collected its inbox before queueing" if unread else "no unread messages remained for this wake"
 
 
 def queue_binary():
@@ -501,13 +528,7 @@ def reserve_exact_followup(db, chat, refused_wake, now):
     """Inside the refusal transaction, move eligible exact-ID sends to one new wake."""
     if not reservation_eligible(db, chat, refused_wake, now):
         return None
-    # Both versions record the requested address separately from the resolved chat.
-    # A resolved name or a pinned named reply must stay with the original refusal.
-    exact = db.execute("SELECT m.id FROM message_wakes w JOIN messages m ON m.id=w.message_id "
-                       "JOIN message_routes r ON r.message_id=m.id "
-                       "WHERE w.wake_id=? AND w.coalesced=1 AND m.read_at IS NULL "
-                       "AND codex_session_key(r.requested_to)=? AND codex_session_key(m.recipient)=? "
-                       "ORDER BY m.created,m.id", (refused_wake, chat, chat)).fetchall()
+    exact = _uncollected_messages(db, refused_wake, exact_chat=chat).fetchall()
     if not exact:
         return None
     wake = str(uuid.uuid4())
@@ -558,7 +579,9 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
             if current["state"] not in OUTSTANDING:
                 # Let older senders share a timeout we recognized from a legacy row.
                 db.execute("UPDATE wake_signals SET state='uncertain' WHERE id=?", (current["id"],))
-            db.execute("INSERT OR IGNORE INTO message_wakes VALUES (?,?,1)", (message_id, current["id"]))
+            linked = db.execute("INSERT OR IGNORE INTO message_wakes VALUES (?,?,1)", (message_id, current["id"]))
+            if linked.rowcount:
+                db.execute("INSERT INTO wake_joins VALUES (?,?)", (message_id, now))
             return current["id"]
         wake = str(uuid.uuid4())
         db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,NULL)", (wake, chat, now, "queueing"))
