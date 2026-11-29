@@ -50,6 +50,7 @@ DISCLOSURE = ("Wake is off unless turned on for a chat. When it is on for a Code
 COALESCE_SECONDS = 3600
 OUTSTANDING = ("queueing", "queued", "uncertain")
 PRE_QUEUE_TERMINAL = ("failed", "refused_owner", "refused_uncertain", "refused_retired", "refused_retirement_unverified")
+INBOX_COLLECTED_BEFORE_RESERVATION = "inbox_collected_before_reservation"
 QUEUED = re.compile(r"Queued message ([0-9a-fA-F-]{36})")
 # ps flattens argv. Match complete UUIDs even next to quotes, option separators,
 # or the colon of a URN, while excluding fragments of longer identifiers.
@@ -584,11 +585,20 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
         db.execute("BEGIN IMMEDIATE")  # Concurrent senders and inbox reads see each other.
         # A message ID predates mailbox assignment. Compare the read that
         # could actually see this message with the time it became visible.
-        collected = db.execute("SELECT 1 FROM messages m LEFT JOIN inbox_reads r ON r.chat=m.recipient "
-                               "LEFT JOIN codex_inbox_reads c ON c.chat=? WHERE m.id=? "
-                               "AND (m.read_at IS NOT NULL OR r.read_at>=? OR c.read_at>=?)",
-                               (chat, message_id, assigned_at, assigned_at)).fetchone()
-        if collected:
+        already_seen = db.execute(
+            "SELECT m.read_at, m.detail FROM messages m "
+            "LEFT JOIN inbox_reads r ON r.chat=m.recipient "
+            "LEFT JOIN codex_inbox_reads c ON c.chat=? WHERE m.id=? "
+            "AND (m.read_at IS NOT NULL OR r.read_at>=? OR c.read_at>=?)",
+            (chat, message_id, assigned_at, assigned_at)).fetchone()
+        if already_seen:
+            # Acknowledgment alone also suppresses wake. The inbox watermark
+            # proves collection of this message while it is still unacknowledged.
+            if already_seen["read_at"] is None:
+                # Keep the reason with the message since no wake was reserved.
+                detail = json.loads(already_seen["detail"] or "{}")
+                detail["wake_skip_reason"] = INBOX_COLLECTED_BEFORE_RESERVATION
+                db.execute("UPDATE messages SET detail=? WHERE id=?", (json.dumps(detail), message_id))
             return None
         now = time.time()
         current = outstanding(db, chat, now)

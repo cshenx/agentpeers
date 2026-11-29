@@ -161,7 +161,17 @@ class Bridge:
                            "AgentPeers supports coding-session delivery on the same machine only.")
         if wake:
             result["receipt"] = wake["receipt"]
-        if unverified_save:
+        collection_note = None
+        if not wake and detail.get("wake_skip_reason") == codex_wake.INBOX_COLLECTED_BEFORE_RESERVATION:
+            result["receipt"] = ("read" if result["read_at"] else
+                                 "no wake queued because the recipient already collected the message")
+            acknowledgment = ("The recipient has acknowledged it." if result["read_at"] else
+                              "Acknowledgment is still pending.")
+            collection_note = ("The recipient collected the message from its AgentPeers inbox before wake reservation. "
+                               "AgentPeers skipped queueing a wake signal. " + acknowledgment +
+                               " Task completion requires separate evidence.")
+            result["delivery_note"] = "Automatic delivery was unavailable. " + collection_note + " Do not resend."
+        elif unverified_save:
             result["delivery_note"] = local_save_note + (
                 " Automatic delivery was unavailable. No read has been acknowledged."
                 if result["status"] == "unavailable" else " Automatic delivery is unconfirmed.")
@@ -206,7 +216,9 @@ class Bridge:
                 "name_discovery_incomplete": "Local session discovery was incomplete.",
                 "name_ambiguous": "Multiple reachable sessions matched the requested name."
             }.get(code, "The destination's receiving route is unavailable.")
-            result["destination_note"] = "At the failed attempt: " + explanation + (" The recipient has since read the saved mailbox message." if result["read_at"] else
+            result["destination_note"] = "At the failed attempt: " + explanation + (
+                " " + collection_note if collection_note else
+                " The recipient has since read the saved mailbox message." if result["read_at"] else
                 " " + local_save_note if unverified_save else
                 " The message is saved for the recipient to collect from its mailbox; a wake signal asks the chat "
                 "to collect it, which is not delivery."

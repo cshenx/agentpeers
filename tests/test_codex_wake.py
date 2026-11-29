@@ -1063,36 +1063,96 @@ mcp.serve(actor=sys.argv[2])
                 self.assertFalse(later["wake"]["coalesced"])
                 self.assertEqual(fresh.calls, [self.queue_argv(), self.open_argv()])
 
-    def test_read_between_assignment_and_reservation_only_suppresses_collected_message(self):
+    def test_read_between_assignment_and_reservation_explains_skipped_wake(self):
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
-        for scope in ("current", "legacy literal", "legacy alternate"):
-            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as root, \
+        inventory = [{"id": C, "runtime": "codex", "name_address": NAME, "surface": "shared-server"}]
+        cases = [(to, reader) for to in (alternate, NAME)
+                 for reader in ("current", "legacy literal", "legacy equivalent")]
+        for to, reader in cases:
+            recipient = C if to == NAME else alternate
+            actor = alternate if recipient == C else C
+            if reader == "legacy literal":
+                actor = recipient
+            collected = reader != "legacy equivalent"
+            with self.subTest(to=to, reader=reader), tempfile.TemporaryDirectory() as root, \
                  patch.dict(os.environ, {"AGENTPEERS_HOME": root}), Bridge() as bridge, \
-                 patch.object(self, "bridge", bridge):
+                 patch.object(self, "bridge", bridge), patch.object(native, "codex_sessions", return_value=inventory):
                 codex_wake.turn_on(bridge.db, C)
                 fake = Fake()
 
                 def collect(_target, envelope, **kwargs):
-                    self.assertEqual(bridge.get(envelope["id"])["recipient"], alternate)
-                    if scope == "current":
-                        rows = bridge.inbox(C, unread=True)
+                    ident = envelope["id"]
+                    self.assertEqual(bridge.get(ident)["recipient"], recipient)
+                    if reader == "current":
+                        with Bridge() as inbox_bridge:
+                            rows = inbox_bridge.inbox(actor, unread=True)
                     else:
-                        actor = alternate if scope == "legacy literal" else C
                         rows = self.legacy_mcp(actor, "inbox", unread=True)
-                    self.assertEqual([row["id"] for row in rows], [] if scope == "legacy alternate" else [envelope["id"]])
+                    self.assertEqual([row["id"] for row in rows], [ident] if collected else [])
                     self.assertEqual(bridge.db.execute("SELECT count(*) FROM wake_signals").fetchone()[0], 0)
                     raise no_route()
 
                 with patch.object(native, "send_codex", side_effect=collect):
-                    sent = self.send(fake, to=alternate)
+                    sent = self.send(fake, to=to)
                 self.assertIsNone(sent["read_at"])
-                if scope == "legacy alternate":
+                if not collected:
                     self.assertEqual(sent["wake"]["state"], "queued")
-                else:
-                    self.assertIsNone(sent["wake"])
-                    self.assertEqual(fake.calls, [])
-                    self.assertEqual(self.send(fake, "later", to=alternate)["wake"]["state"], "queued")
+                    self.assertNotIn("wake_skip_reason", sent["detail"])
+                    self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+                    continue
+
+                ident = sent["id"]
+                self.assertIsNone(sent["wake"])
+                self.assertIsNone(sent["read_by"])
+                self.assertEqual(sent["delivery"], "unavailable")
+                self.assertTrue(sent["mailbox_available"])
+                self.assertEqual(sent["detail"]["route_failure"]["code"], "desktop_ipc_unsupported")
+                self.assertEqual(sent["detail"]["wake_skip_reason"], "inbox_collected_before_reservation")
+                self.assertEqual(sent["receipt"], "no wake queued because the recipient already collected the message")
+                for field in ("delivery_note", "destination_note"):
+                    self.assertIn("collected the message from its AgentPeers inbox", sent[field])
+                    self.assertIn("AgentPeers skipped queueing a wake signal.", sent[field])
+                    self.assertIn("Acknowledgment is still pending.", sent[field])
+                    self.assertIn("Task completion requires separate evidence.", sent[field])
+                    self.assertNotIn("can collect", sent[field])
+                    self.assertNotIn("to collect", sent[field])
+                    self.assertEqual(bridge.get(ident)[field], sent[field])
+
+                old_status = self.legacy_mcp(recipient, "message_status", id=ident)
+                self.assertIsNone(old_status["wake"])
+                self.assertIsNone(old_status["read_at"])
+                self.assertEqual(old_status["detail"]["wake_skip_reason"], sent["detail"]["wake_skip_reason"])
+                acknowledgment = (bridge.ack(ident, actor) if reader == "current" else
+                                  self.legacy_mcp(actor, "acknowledge", id=ident))
+                self.assertEqual(acknowledgment["delivery"], "read")
+                acked = self.send(fake, to=to, ident=ident)
+                self.assertTrue(acked["reused_id"])
+                self.assertIsNone(acked["wake"])
+                self.assertEqual(acked["transport_status"], "unavailable")
+                self.assertEqual(acked["read_at"], acknowledgment["read_at"])
+                self.assertEqual(acked["delivery"], "read")
+                self.assertEqual(acked["receipt"], "read")
+                self.assertIn("The recipient has acknowledged it.", acked["delivery_note"])
+                self.assertEqual(bridge.db.execute("SELECT count(*) FROM wake_signals").fetchone()[0], 0)
+                self.assertEqual(fake.calls, [])
+                self.assertEqual(self.send(fake, "later", to=to)["wake"]["state"], "queued")
                 self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+
+    def test_acknowledgment_without_inbox_collection_does_not_claim_collection(self):
+        codex_wake.turn_on(self.bridge.db, C)
+        fake = Fake()
+
+        def acknowledge(_target, envelope, **kwargs):
+            self.bridge.ack(envelope["id"], C)
+            raise no_route()
+
+        with patch.object(native, "send_codex", side_effect=acknowledge):
+            sent = self.send(fake)
+        self.assertEqual(sent["delivery"], "read")
+        self.assertIsNone(sent["wake"])
+        self.assertNotIn("wake_skip_reason", sent["detail"])
+        self.assertNotIn("collected", sent["delivery_note"])
+        self.assertEqual(fake.calls, [])
 
     def test_shared_wake_in_both_directions_with_queue_and_link_timeouts(self):
         old_native, old_wake = self.legacy.native, self.legacy.codex_wake
