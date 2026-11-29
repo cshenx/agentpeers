@@ -21,11 +21,13 @@ def hold(root, message_id, point, release):
         time.sleep(0.005)
 
 
-def main(source, package, actor, chat, message_id, named, outcome, gates):
+def main(source, package, actor, message_id, named, outcome, gates):
     sys.path.insert(0, source)
     mcp = importlib.import_module(package + ".mcp")
     native = mcp.native
     wake = importlib.import_module(package + ".codex_wake")
+    # The fixture sender's command line must not look like a terminal owner.
+    chat = os.environ["FIXTURE_CODEX_CHAT"]
     root = Path.cwd()
     gates = gates.split(",")
     owners = 0
@@ -45,7 +47,7 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
             os.kill(os.getpid(), signal.SIGKILL)
         if outcome == "refusal":
             raise wake.NotWoken("refused_uncertain", "fixture could not verify ownership")
-        if "scan-queue" in gates:
+        if "scan-queue" in gates or "scan-host" in gates:
             return scan_ownership(ident)
         return {"app": "/Fixture/ChatGPT.app"}
 
@@ -80,7 +82,7 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
                 parent, executable, _ = listed[argv[-1]]
                 return subprocess.CompletedProcess(argv, 0, f"{parent} {executable}\n", "")
 
-        if argv[0] in (sys.executable, "/bin/ps"):
+        if argv[0] in (sys.executable, "/bin/ps", "/usr/sbin/lsof"):
             return run_command(argv, **kwargs)
         if "real-queue" in gates and argv[0] == str(binary):
             if "prelaunch" in gates:
@@ -107,7 +109,7 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
         [{"id": chat, "runtime": "codex", "name_address": named, "surface": "shared-server"}] if named else [])
     native.receive_route = lambda sender: {"session_id": sender, "status": "available"}
     native.send_codex = no_route
-    if "scan-queue" in gates:
+    if "scan-queue" in gates or "scan-host" in gates:
         native.codex_desktop_app = lambda: {"path": "/Fixture/ChatGPT.app"}
     wake.platform.system = lambda: "Darwin"
     if "real-queue" in gates and outcome != "missing binary":

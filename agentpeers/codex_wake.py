@@ -681,25 +681,21 @@ def run_wake(chat, *, requested_to, root, queue, check_eligibility):
         return "refused_retired", {**detail, "reason": "The destination chat is retired.",
                                    "retired_name_only": True}
     command = [binary, "queue", "--thread", ident, "--message", WAKE_TEXT]
-    while True:
-        try:
-            skipped = check_eligibility(retired, detail)
-        except sqlite3.Error as exc:
-            return "failed", {**detail, "reason": "Could not verify wake eligibility: " + str(exc)}
-        if skipped is not None:
-            return "failed", skipped
-        try:
-            result = queue(command, env)
-        except _QueueEligibilityChanged:
-            continue  # The child did not claim or execute the queue.
-        except FileNotFoundError as exc:
-            return "failed", {**detail, "codex": binary, "reason": "Codex CLI not found: " + str(exc)}
-        except _QueueLaunchError as exc:
-            return "failed", {**detail, "codex": binary, "reason": str(exc)}
-        except (OSError, subprocess.SubprocessError) as exc:
-            return "uncertain", {**detail, "queue_attempted": True, "codex": binary,
-                                 "reason": "codex queue outcome unknown: " + str(exc)}
-        break
+    try:
+        skipped = check_eligibility(retired, detail)
+    except sqlite3.Error as exc:
+        return "failed", {**detail, "reason": "Could not verify wake eligibility: " + str(exc)}
+    if skipped is not None:
+        return "failed", skipped
+    try:
+        result = queue(command, env)
+    except FileNotFoundError as exc:
+        return "failed", {**detail, "codex": binary, "reason": "Codex CLI not found: " + str(exc)}
+    except _QueueLaunchError as exc:
+        return "failed", {**detail, "codex": binary, "reason": str(exc)}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "uncertain", {**detail, "queue_attempted": True, "codex": binary,
+                             "reason": "codex queue outcome unknown: " + str(exc)}
     detail.update(queue_attempted=True, codex=binary)
     detail["queue_returned_at"] = time.time()
     output = ((result.stdout or "") + (result.stderr or "")).strip()[:500]
@@ -835,6 +831,9 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
             state, detail = run_wake(chat, requested_to=requested_to, root=root,
                                      queue=lambda argv, env: _launch_queue(db, root, wake, argv, env),
                                      check_eligibility=check_eligibility)
+        except _QueueEligibilityChanged:
+            # The launcher did not claim the wake. Refresh ownership and retirement too.
+            continue
         except _WaitForQueue as other:
             await_competitor(other.args[0])
             # Ownership and retirement may have changed while the other sender ran.

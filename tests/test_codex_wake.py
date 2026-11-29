@@ -196,10 +196,10 @@ class Base(unittest.TestCase):
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                      "params": {"name": tool, "arguments": arguments}}]
         proc = run_process([sys.executable, "-I", "-B", str(Path(__file__).with_name("codex_wake_fixture.py")),
-                            str(source), package, actor, chat, fixture_id, named, outcome, gates],
+                            str(source), package, actor, fixture_id, named, outcome, gates],
                            input="".join(json.dumps(request) + "\n" for request in requests),
                            env={"AGENTPEERS_HOME": str(root), "CODEX_HOME": str(root / "codex"),
-                                "CLAUDE_CONFIG_DIR": str(root / "claude")},
+                                "CLAUDE_CONFIG_DIR": str(root / "claude"), "FIXTURE_CODEX_CHAT": chat},
                            cwd=root, check=True, text=True, capture_output=True, timeout=20)
         initialized, response = map(json.loads, proc.stdout.splitlines())
         self.assertEqual(initialized["result"]["serverInfo"]["version"], version)
@@ -1082,6 +1082,58 @@ mcp.serve(actor=sys.argv[2])
                 self.assertEqual([json.loads(line) for line in effects_file.read_text().splitlines()], expected)
                 for ident in (older_id, newer_id):
                     self.assertIsNone(bridge.get(ident)["read_at"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "uses macOS process inspection")
+    def test_launcher_refresh_rechecks_a_new_terminal_owner(self):
+        alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
+        for owner_exits in (False, True):
+            with self.subTest(owner_exits=owner_exits), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 ThreadPoolExecutor(max_workers=1) as worker:
+                root = Path(directory)
+                older_id, newer_id = str(uuid.uuid4()), str(uuid.uuid4())
+                release = root / f"{older_id}.release-prelaunch"
+                rollout = root / "codex" / "sessions" / "2026" / "11" / "29" / f"rollout-fixture-{IDENT}.jsonl"
+                rollout.parent.mkdir(parents=True)
+                rollout.touch()
+                codex_wake.turn_on(bridge.db, C)
+                older = worker.submit(self.fixture_send, root, older_id, alternate,
+                                      gates="prelaunch,real-queue,scan-host")
+                try:
+                    self.wait_for_fixture_gate(root, older_id, "prelaunch", older)
+                    # The legacy read closes sharing without selecting the alternate spelling.
+                    self.assertEqual(self.fixture_mcp(root, C, "inbox", legacy=True, unread=True), [])
+                    with subprocess.Popen([sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.read()", IDENT],
+                                          stdin=subprocess.PIPE) as owner:
+                        newer = self.fixture_send(root, newer_id, C, gates="real-queue,scan-host")["wake"]
+                        self.assertNotEqual(newer["id"], bridge.get(older_id)["wake"]["id"])
+                        self.assertEqual(newer["state"], "refused_owner", newer)
+                        self.assertIn(f"process {owner.pid} ", newer["detail"]["reason"])
+                        if owner_exits:
+                            owner.stdin.close()
+                            owner.wait(timeout=5)
+                        release.touch()
+                        lead = older.result(timeout=10)["wake"]
+                        if not owner_exits:
+                            self.assertIsNone(owner.poll())
+                            self.assertEqual(lead["state"], "refused_owner", lead)
+                            self.assertIn(f"process {owner.pid} ", lead["detail"]["reason"])
+                finally:
+                    release.touch()
+
+                effects = root / "queue-effects.jsonl"
+                if owner_exits:
+                    self.assertEqual(lead["state"], "queued", lead)
+                    self.assertEqual([json.loads(line) for line in effects.read_text().splitlines()],
+                                     [[older_id, "queue"], [older_id, "open"]])
+                else:
+                    self.assertFalse(lead["detail"]["queue_attempted"])
+                    self.assertFalse(lead["detail"]["link_attempted"])
+                    self.assertFalse(effects.exists())
+                self.assertEqual(self.fixture_mcp(root, OTHER, "inbox", unread=True), [])
+                inbox = self.fixture_mcp(root, C, "inbox", unread=True)
+                self.assertEqual({row["id"] for row in inbox}, {older_id, newer_id})
+                self.assertTrue(all(row["read_at"] is None and row["authority"] == AUTHORITY for row in inbox))
 
     def test_later_send_recovers_a_dead_sender_only_with_prelaunch_evidence(self):
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
