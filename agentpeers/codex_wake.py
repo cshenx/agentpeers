@@ -66,6 +66,7 @@ UNTRACKED_QUEUE_UNRESOLVED = "another wake without launch tracking may already h
 COLLECTED = "an inbox check covered the pending messages before queueing"
 FOLLOWUP_INELIGIBLE = "The follow-up is no longer eligible."
 QUEUED = re.compile(r"Queued message ([0-9a-fA-F-]{36})")
+QUEUE_OUTPUT_LIMIT = 500
 # ps flattens argv. Match complete UUIDs even next to quotes, option separators,
 # or the colon of a URN, while excluding fragments of longer identifiers.
 COMMAND_UUID = re.compile(r"(?<!\w)(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32})(?!\w)",
@@ -339,9 +340,10 @@ def queue_binary():
 
 
 class NotWoken(Exception):
-    def __init__(self, state, reason):
+    def __init__(self, state, reason, *, queue_process_seen=False):
         super().__init__(reason)
         self.state = state
+        self.queue_process_seen = queue_process_seen
 
 
 def process(pid):
@@ -452,19 +454,25 @@ def ownership(ident):
         ancestry.add(pid)
         pid = processes[pid][0]
     owners = []
+    queue_args = f" queue --thread {ident} --message {WAKE_TEXT}"
     for pid in dict.fromkeys(holders + naming):
         if not pid.isdigit():
             raise NotWoken("refused_uncertain", "unreadable process id " + repr(pid))
         candidate = int(pid)
         if pid not in holders and (candidate == sender or is_sender_shell(candidate, ancestry, processes)):
             continue
+        # The argv identifies a possible AgentPeers queue, not its reservation.
+        # Use it only to decide whether to wait and run a fresh ownership scan.
+        queue_process_seen = pid in naming and processes[candidate][1].endswith(queue_args)
         owned = app_owned(candidate, app["path"])
         if owned is None:
-            raise NotWoken("refused_uncertain", "could not trace process " + pid + " to its parent")
+            raise NotWoken("refused_uncertain", "could not trace process " + pid + " to its parent",
+                           queue_process_seen=queue_process_seen)
         if not owned:
             info = process(int(pid))
             raise NotWoken("refused_owner", "process " + pid + " (" + (info[1] if info else "unknown") +
-                           ") outside the desktop app holds or names this chat")
+                           ") outside the desktop app holds or names this chat",
+                           queue_process_seen=queue_process_seen)
         owners.append(int(pid))
     return {"app": app["path"], "rollout_held_by_app": [int(p) for p in holders], "app_processes": owners}
 
@@ -482,8 +490,15 @@ def _definitely_failed(row):
         return True
     if row["state"] != "failed":
         return False
-    # Older senders counted a missing executable as an attempt.
-    return detail.get("queue_rejected") is True or str(detail.get("reason", "")).startswith("Codex CLI not found: ")
+    reason = str(detail.get("reason", ""))
+    if detail.get("queue_rejected") is True or reason.startswith("Codex CLI not found: "):
+        return True
+    # 0.11.4 records a positive exit as failed even if the output confirms a
+    # queue. A signal exit or possibly truncated output cannot rule one out.
+    output = detail.get("queue_output")
+    return (detail.get("queue_attempted") is True and detail.get("link_attempted") is False
+            and not detail.get("queued_message") and re.fullmatch(r"codex queue exited [1-9][0-9]*", reason)
+            and isinstance(output, str) and len(output) < QUEUE_OUTPUT_LIMIT and not QUEUED.search(output))
 
 
 def _reserve_wake(db, chat, now, root):
@@ -567,20 +582,22 @@ def _wait_for_queue(db, wake, deadline):
         time.sleep(0.05)
 
 
-def _queue_during_ownership_check(db, chat, since, rechecked):
+def _queues_during_ownership_check(db, chat, since, queue_process_seen):
     # An AgentPeers queue command names this chat in ps. A refusal during its
     # lifetime needs a fresh scan after the outcome, even if the command exited
     # and its launch row was removed while the first scan was in progress.
-    rows = db.execute("SELECT s.id,s.state,s.detail FROM wake_signals s "
-                      "JOIN wake_queue_checks q ON q.wake_id=s.id "
+    # Legacy senders have no launch metadata. Consider them only when the
+    # process snapshot itself showed the fixed queue command for this chat.
+    rows = db.execute("SELECT s.id,s.state,s.detail,l.sender_pid FROM wake_signals s "
+                      "LEFT JOIN wake_queue_checks q ON q.wake_id=s.id "
                       "LEFT JOIN wake_queue_launches l ON l.wake_id=s.id "
-                      "WHERE s.chat=? AND q.checked_at IS NOT NULL AND "
-                      "(s.state!='queueing' OR (l.started=1 AND l.error IS NULL))", (chat,))
+                      "WHERE s.chat=? AND s.created>=? AND ("
+                      "(q.checked_at IS NOT NULL AND (s.state!='queueing' OR (l.started=1 AND l.error IS NULL))) "
+                      "OR (q.wake_id IS NULL AND ?))", (chat, since - COALESCE_SECONDS, queue_process_seen))
     for row in rows:
-        if row["id"] in rechecked:
-            continue
         if row["state"] == "queueing":
-            return row["id"]
+            yield row
+            continue
         try:
             detail = json.loads(row["detail"])
         except (TypeError, ValueError):
@@ -588,11 +605,10 @@ def _queue_during_ownership_check(db, chat, since, rechecked):
         if isinstance(detail, dict) and detail.get("queue_attempted") is True:
             finished = detail.get("finished_at")
             if isinstance(finished, (int, float)) and finished >= since:
-                return row["id"]
-    return None
+                yield row
 
 
-def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), can_wait):
+def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), can_wait, overlapping):
     """Check the work already attached to a reservation in the caller's transaction."""
     if not enabled(db, chat):
         return WAKE_DISABLED
@@ -620,12 +636,14 @@ def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), can_wait):
     only_retired = False
     for (requested_to,) in _uncollected_messages(db, wake):
         if route_key(requested_to) not in retired:
-            # The older queue can cover this work if it was checked or still
-            # waiting to exec after the mail became visible. A rejection lets
-            # this wake queue instead.
-            earlier = db.execute(competing + "AND (s.created,s.rowid)<(?,?) AND (q.checked_at>=? OR EXISTS "
+            # An older queue can cover this work if it was checked or still
+            # waiting to exec after the mail became visible, or if it
+            # overlapped the ownership scan. A rejection lets this wake queue.
+            placeholders = ",".join("?" for _ in overlapping)
+            earlier = db.execute(competing + "AND (s.created,s.rowid)<(?,?) "
+                                 f"AND (q.checked_at>=? OR s.id IN ({placeholders}) OR EXISTS "
                                  "(SELECT 1 FROM wake_queue_overlaps WHERE wake_id=? AND earlier_wake_id=s.id))",
-                                 (*order, current["created"], wake)).fetchall()
+                                 (*order, current["created"], *overlapping, wake)).fetchall()
             reason, pending_earlier = _queue_conflict(db, earlier, EARLIER_CHECKED, now)
             if reason:
                 return reason
@@ -690,6 +708,8 @@ def run_wake(chat, *, requested_to, root, queue, check_eligibility):
     try:
         detail["owner"] = ownership(ident)
     except NotWoken as exc:
+        if exc.queue_process_seen:
+            detail["queue_process_seen"] = True
         return exc.state, {**detail, "reason": str(exc)}
     detail["owner_checked_at"] = time.time()
     env = connection_env()
@@ -720,7 +740,7 @@ def run_wake(chat, *, requested_to, root, queue, check_eligibility):
                              "reason": "codex queue outcome unknown: " + str(exc)}
     detail.update(queue_attempted=True, codex=binary)
     detail["queue_returned_at"] = time.time()
-    output = ((result.stdout or "") + (result.stderr or "")).strip()[:500]
+    output = ((result.stdout or "") + (result.stderr or "")).strip()[:QUEUE_OUTPUT_LIMIT]
     detail["queue_output"] = output
     found = QUEUED.search(result.stdout or "")
     if result.returncode:
@@ -748,7 +768,7 @@ def run_wake(chat, *, requested_to, root, queue, check_eligibility):
     return "queued", detail
 
 
-def resolve_exact_followers(db, chat, refused_wake, refusal, now, *, root, can_wait):
+def resolve_exact_followers(db, chat, refused_wake, refusal, now, *, root, can_wait, overlapping):
     """Resolve exact-ID followers in the transaction that records the name refusal."""
     # A resolved name or pinned named reply keeps the original refusal.
     exact = db.execute(
@@ -761,7 +781,7 @@ def resolve_exact_followers(db, chat, refused_wake, refusal, now, *, root, can_w
     if not exact:
         return None
 
-    reason = _pending_wake_ineligibility(db, chat, refused_wake, now, can_wait=can_wait)
+    reason = _pending_wake_ineligibility(db, chat, refused_wake, now, can_wait=can_wait, overlapping=overlapping)
     unseen = [row["id"] for row in exact if row["uncollected"]]
     followup = None
     links = []
@@ -808,6 +828,7 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
     skipped = None
     deadline = None
     untracked_deadline = None
+    overlapping = set()
     skip_flag = "followup_skipped" if is_followup else "initial_skipped"
 
     def can_wait(untracked=False):
@@ -815,7 +836,7 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
         return ((deadline is None or now < deadline)
                 and (not untracked or untracked_deadline is None or now < untracked_deadline))
 
-    def await_competitor(other, untracked=False):
+    def await_competitor(other, untracked):
         nonlocal deadline, untracked_deadline
         now = time.monotonic()
         if deadline is None:
@@ -842,7 +863,8 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
         with db:
             db.execute("BEGIN IMMEDIATE")
             now = time.time()
-            reason = _pending_wake_ineligibility(db, chat, wake, now, retired=retired, can_wait=can_wait)
+            reason = _pending_wake_ineligibility(db, chat, wake, now, retired=retired, can_wait=can_wait,
+                                                 overlapping=overlapping)
             collected = _collected_message_ids(db, wake)
             if reason is None:
                 # Publish the decision so the launcher can claim it before exec.
@@ -854,7 +876,6 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
         skipped = outcome
         return skipped
 
-    rechecked_queues = {wake}
     while True:
         checking_since = time.time()
         try:
@@ -870,14 +891,19 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
             continue
         except Exception as exc:  # Never let a wake failure change the stored message.
             state, detail = "uncertain", {"reason": "wake outcome unknown: " + str(exc)}
+        queue_process_seen = detail.pop("queue_process_seen", False)
         if state in ("refused_owner", "refused_uncertain") and can_wait():
             try:
-                other = _queue_during_ownership_check(db, chat, checking_since, rechecked_queues)
+                others = [row for row in _queues_during_ownership_check(db, chat, checking_since, queue_process_seen)
+                          if row["id"] != wake and row["id"] not in overlapping]
             except sqlite3.Error:
                 break  # Keep the refusal if overlap could not be verified.
-            if other is not None:
-                rechecked_queues.add(other)
-                await_competitor(other)
+            if others:
+                for row in others:
+                    overlapping.add(row["id"])
+                    untracked = row["sender_pid"] is None
+                    if row["state"] == "queueing" and can_wait(untracked):
+                        await_competitor(row["id"], untracked)
                 continue
         break
     if skipped is not None:
@@ -894,8 +920,10 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
                     # Capture selection evidence while the messages still point to this wake.
                     collected = _collected_message_ids(db, wake)
                 now = time.time()
-                followup = (resolve_exact_followers(db, chat, wake, detail, now, root=root, can_wait=can_wait)
-                            if recover_exact else None)
+                followup = None
+                if recover_exact:
+                    followup = resolve_exact_followers(db, chat, wake, detail, now, root=root, can_wait=can_wait,
+                                                       overlapping=overlapping)
                 record_outcome(state, detail, now)
             return followup
         except _WaitForQueue as other:

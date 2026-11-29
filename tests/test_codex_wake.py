@@ -210,6 +210,11 @@ class Base(unittest.TestCase):
     def wait_for_fixture_owner(self, root, ident, gate, pending):
         self.wait_for_fixture_gate(root, ident, f"owner{gate}", pending)
 
+    def create_fixture_rollout(self, root):
+        rollout = root / "codex" / "sessions" / "2026" / "11" / "29" / f"rollout-fixture-{IDENT}.jsonl"
+        rollout.parent.mkdir(parents=True)
+        rollout.touch()
+
     def wait_for_fixture_gate(self, root, ident, gate, pending):
         reached = root / f"{ident}.{gate}"
         deadline = time.monotonic() + 5
@@ -886,13 +891,15 @@ class WakeOnSend(Base):
 
 
 class LaunchOverlap(Base):
-    def test_inbox_after_launcher_claim_only_shares_a_wake_still_before_exec(self):
-        cases = (("postclaim", "queued", "queued", "initial_skipped"),
-                 ("postclaim", "queue rejection", "failed", "queued"),
-                 ("queue-child", "queued", "queued", "queued"),
-                 ("opening", "queued", "queued", "queued"))
-        for point, outcome, old_state, new_state in cases:
-            with self.subTest(point=point, outcome=outcome), tempfile.TemporaryDirectory() as directory, \
+    def test_inbox_after_claim_checks_pre_exec_and_ownership_scan_overlap(self):
+        cases = (("postclaim", "queued", "queued", "initial_skipped", False),
+                 ("postclaim", "queue rejection", "failed", "queued", False),
+                 ("queue-child", "queued", "queued", "queued", False),
+                 ("queue-child", "queued", "queued", "initial_skipped", True),
+                 ("opening", "queued", "queued", "queued", False))
+        for point, outcome, old_state, new_state, scan_queue in cases:
+            with self.subTest(point=point, outcome=outcome, scan_queue=scan_queue), \
+                 tempfile.TemporaryDirectory() as directory, \
                  patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
                  ThreadPoolExecutor(max_workers=2) as workers:
                 root = Path(directory)
@@ -901,6 +908,8 @@ class LaunchOverlap(Base):
                 release_older = root / f"{older_id}.release-{point}"
                 release_newer = root / f"{newer_id}.release1"
                 codex_wake.turn_on(bridge.db, C)
+                if scan_queue:
+                    self.create_fixture_rollout(root)
                 older = workers.submit(self.fixture_send, root, older_id, C, gates=f"real-queue,{point}",
                                        outcome=outcome)
                 try:
@@ -913,16 +922,19 @@ class LaunchOverlap(Base):
                     inbox = self.fixture_mcp(root, C, "inbox", unread=True)
                     self.assertEqual([row["id"] for row in inbox], [older_id])
 
-                    newer = workers.submit(self.fixture_send, root, newer_id, C, gates="1,waiting,real-queue")
+                    gates = "1,waiting,real-queue" + (",scan-queue" if scan_queue else "")
+                    newer = workers.submit(self.fixture_send, root, newer_id, C, gates=gates)
                     self.wait_for_fixture_owner(root, newer_id, 1, newer)
                     second = bridge.get(newer_id)["wake"]
                     self.assertNotEqual(first["id"], second["id"])
                     self.assertLess(checked_at, second["queued_at"])
+                    self.assertEqual(bridge.db.execute("SELECT earlier_wake_id FROM wake_queue_overlaps WHERE wake_id=?",
+                                                       (second["id"],)).fetchone() is not None, point == "postclaim")
                     self.assertEqual(effects_file.exists(), point != "postclaim")
-                    if outcome == "queue rejection":
+                    if outcome == "queue rejection" or scan_queue:
                         release_newer.touch()
                         self.wait_for_fixture_gate(root, newer_id, "waiting", newer)
-                        self.assertFalse(effects_file.exists())
+                        self.assertEqual(effects_file.exists(), scan_queue)
                     release_older.touch()
                     self.assertEqual(older.result(timeout=10)["wake"]["state"], old_state)
                     release_newer.touch()
@@ -1153,9 +1165,7 @@ mcp.serve(actor=sys.argv[2])
                 root = Path(directory)
                 older_id, newer_id = str(uuid.uuid4()), str(uuid.uuid4())
                 release = root / f"{older_id}.release-prelaunch"
-                rollout = root / "codex" / "sessions" / "2026" / "11" / "29" / f"rollout-fixture-{IDENT}.jsonl"
-                rollout.parent.mkdir(parents=True)
-                rollout.touch()
+                self.create_fixture_rollout(root)
                 codex_wake.turn_on(bridge.db, C)
                 older = worker.submit(self.fixture_send, root, older_id, alternate,
                                       gates="prelaunch,real-queue,scan-host")
@@ -1414,21 +1424,28 @@ mcp.serve(actor=sys.argv[2])
 
     def test_ownership_scan_rechecks_after_an_overlapping_queue_process(self):
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
-        cases = (("queue rejection", False, False, "queued"),
-                 ("queued", False, False, "initial_skipped"),
-                 ("queue rejection", True, False, "queued"),
-                 ("queue rejection", False, True, "refused_owner"))
-        for outcome, settles_during_scan, terminal_owner, expected in cases:
-            with self.subTest(outcome=outcome, settles_during_scan=settles_during_scan, terminal_owner=terminal_owner), \
+        cases = ((False, "queue rejection", False, False, "queued"),
+                 (False, "queued", False, False, "initial_skipped"),
+                 (False, "queue rejection", True, False, "queued"),
+                 (False, "queue rejection", False, True, "refused_owner"),
+                 (True, "queue rejection", False, False, "queued"),
+                 (True, "queue rejection", True, False, "queued"),
+                 (True, "queue rejection", False, True, "refused_owner"),
+                 (True, "queued", False, False, "initial_skipped"),
+                 (True, "queue killed", False, False, "initial_skipped"),
+                 (True, "queue error with confirmation", False, False, "initial_skipped"),
+                 (True, "queue error with truncated confirmation", False, False, "initial_skipped"))
+        for legacy, outcome, settles_during_scan, terminal_owner, expected in cases:
+            with self.subTest(legacy=legacy, outcome=outcome, settles_during_scan=settles_during_scan,
+                              terminal_owner=terminal_owner), \
                  tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), \
                  Bridge() as bridge, patch.object(self, "bridge", bridge), ThreadPoolExecutor(max_workers=2) as workers:
                 root = Path(directory)
                 older_id, newer_id = str(uuid.uuid4()), str(uuid.uuid4())
-                rollout = root / "codex" / "sessions" / "2026" / "11" / "29" / f"rollout-fixture-{IDENT}.jsonl"
-                rollout.parent.mkdir(parents=True)
-                rollout.touch()
+                self.create_fixture_rollout(root)
                 codex_wake.turn_on(bridge.db, C)
-                older = workers.submit(self.fixture_send, root, older_id, alternate, outcome=outcome,
+                older = workers.submit(self.fixture_send, root, older_id, C if legacy else alternate,
+                                       legacy=legacy, outcome=outcome,
                                        gates="1,real-queue,queue-child")
                 new_gates = "1,waiting,real-queue,scan-queue"
                 if settles_during_scan:
@@ -1439,7 +1456,8 @@ mcp.serve(actor=sys.argv[2])
                 release_snapshot = root / f"{newer_id}.release-owner-snapshot"
                 try:
                     self.wait_for_fixture_owner(root, older_id, 1, older)
-                    self.assertEqual(self.legacy_mcp(C, "inbox", unread=True), [])
+                    inbox = self.fixture_mcp(root, C, "inbox", legacy=True, unread=True)
+                    self.assertEqual([row["id"] for row in inbox], [older_id] if legacy else [])
                     newer = workers.submit(self.fixture_send, root, newer_id, NAME, named=NAME, gates=new_gates)
                     self.wait_for_fixture_owner(root, newer_id, 1, newer)
                     old_wake, new_wake = (bridge.get(ident)["wake"] for ident in (older_id, newer_id))
@@ -1477,6 +1495,136 @@ mcp.serve(actor=sys.argv[2])
                                  effects)
                 inbox = self.fixture_mcp(root, C, "inbox", unread=True)
                 self.assertEqual({row["id"] for row in inbox if row["read_at"] is None}, {older_id, newer_id})
+
+    def test_legacy_queue_overlap_preserves_exact_followup_after_name_retires(self):
+        for outcome in ("queued", "queue rejection"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 patch.object(self, "bridge", bridge), ThreadPoolExecutor(max_workers=2) as workers:
+                root = Path(directory)
+                legacy_id, named_id, exact_id = (str(uuid.uuid4()) for _ in range(3))
+                self.create_fixture_rollout(root)
+                codex_wake.turn_on(bridge.db, C)
+                legacy = workers.submit(self.fixture_send, root, legacy_id, C, legacy=True, outcome=outcome,
+                                        gates="real-queue,queue-child")
+                release_legacy = root / f"{legacy_id}.release-queue-child"
+                release_named = root / f"{named_id}.release1"
+                try:
+                    self.wait_for_fixture_gate(root, legacy_id, "queue-child", legacy)
+                    inbox = self.fixture_mcp(root, C, "inbox", legacy=True, unread=True)
+                    self.assertEqual([row["id"] for row in inbox], [legacy_id])
+                    named = workers.submit(self.fixture_send, root, named_id, NAME, named=NAME,
+                                           gates="1,real-queue,scan-queue,waiting")
+                    self.wait_for_fixture_owner(root, named_id, 1, named)
+                    exact = self.fixture_send(root, exact_id, C)["wake"]
+                    self.assertTrue(exact["coalesced"])
+                    self.assertEqual(exact["id"], bridge.get(named_id)["wake"]["id"])
+                    release_named.touch()
+                    self.wait_for_fixture_gate(root, named_id, "waiting", named)
+                    self.set_retirement_registry([{"retired": NAME, "replacement": None}])
+                    release_legacy.touch()
+                    self.assertEqual(legacy.result(timeout=5)["wake"]["state"],
+                                     "queued" if outcome == "queued" else "failed")
+                    named_wake = named.result(timeout=5)["wake"]
+                finally:
+                    release_legacy.touch()
+                    release_named.touch()
+
+                self.assertEqual(named_wake["state"], "refused_retired")
+                self.assertFalse(named_wake["detail"]["queue_attempted"])
+                followup = bridge.get(exact_id)["wake"]
+                self.assertNotEqual(followup["id"], named_wake["id"])
+                effects = [[legacy_id, "queue"]]
+                if outcome == "queued":
+                    self.assertEqual(followup["state"], "skipped")
+                    self.assertEqual(followup["detail"]["reason"], codex_wake.EARLIER_CHECKED)
+                    effects.append([legacy_id, "open"])
+                else:
+                    self.assertEqual(followup["state"], "queued")
+                    effects.extend([[named_id, "queue"], [named_id, "open"]])
+                self.assertEqual([json.loads(line) for line in (root / "queue-effects.jsonl").read_text().splitlines()],
+                                 effects)
+                self.assertIsNone(bridge.get(exact_id)["read_at"])
+
+    def test_legacy_queue_overlap_respects_short_wait_before_receipt_is_recorded(self):
+        for process_exits in (False, True):
+            with self.subTest(process_exits=process_exits), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 ThreadPoolExecutor(max_workers=2) as workers:
+                root = Path(directory)
+                legacy_id, newer_id = (str(uuid.uuid4()) for _ in range(2))
+                self.create_fixture_rollout(root)
+                codex_wake.turn_on(bridge.db, C)
+                legacy = workers.submit(self.fixture_send, root, legacy_id, C, legacy=True, outcome="queue rejection",
+                                        gates="real-queue,queue-child,finalizing1")
+                release_queue = root / f"{legacy_id}.release-queue-child"
+                release_receipt = root / f"{legacy_id}.release-finalizing1"
+                try:
+                    self.wait_for_fixture_gate(root, legacy_id, "queue-child", legacy)
+                    inbox = self.fixture_mcp(root, C, "inbox", legacy=True, unread=True)
+                    self.assertEqual([row["id"] for row in inbox], [legacy_id])
+                    newer = workers.submit(self.fixture_send, root, newer_id, C, gates="real-queue,scan-queue,waiting")
+                    self.wait_for_fixture_gate(root, newer_id, "waiting", newer)
+                    if process_exits:
+                        release_queue.touch()
+                        self.wait_for_fixture_gate(root, legacy_id, "finalizing1", legacy)
+                    saved = newer.result(timeout=5)
+                    self.assertEqual(bridge.get(legacy_id)["wake"]["state"], "queueing")
+                    self.assertFalse(saved["wake"]["detail"]["queue_attempted"])
+                    if process_exits:
+                        self.assertEqual(saved["wake"]["state"], "initial_skipped")
+                        self.assertEqual(saved["wake"]["detail"]["reason"], codex_wake.UNTRACKED_QUEUE_UNRESOLVED)
+                    else:
+                        self.assertEqual(saved["wake"]["state"], "refused_owner")
+                        pid = (root / f"{legacy_id}.queue-child").read_text().split()[0]
+                        self.assertIn(f"process {pid} ", saved["wake"]["detail"]["reason"])
+                finally:
+                    release_queue.touch()
+                    release_receipt.touch()
+
+                self.assertEqual(legacy.result(timeout=5)["wake"]["state"], "failed")
+                self.assertEqual([json.loads(line) for line in (root / "queue-effects.jsonl").read_text().splitlines()],
+                                 [[legacy_id, "queue"]])
+                inbox = self.fixture_mcp(root, C, "inbox", unread=True)
+                self.assertEqual({row["id"] for row in inbox if row["read_at"] is None}, {legacy_id, newer_id})
+
+    def test_legacy_follower_cannot_recheck_ownership_after_current_queue_rejects(self):
+        alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), \
+             Bridge() as bridge, ThreadPoolExecutor(max_workers=1) as worker:
+            root = Path(directory)
+            older_id, newer_id = str(uuid.uuid4()), str(uuid.uuid4())
+            self.create_fixture_rollout(root)
+            codex_wake.turn_on(bridge.db, C)
+            older = worker.submit(self.fixture_send, root, older_id, alternate, outcome="queue rejection",
+                                  gates="1,real-queue,queue-child")
+            release_owner = root / f"{older_id}.release1"
+            release_queue = root / f"{older_id}.release-queue-child"
+            try:
+                self.wait_for_fixture_owner(root, older_id, 1, older)
+                self.assertEqual(self.fixture_mcp(root, C, "inbox", legacy=True, unread=True), [])
+                release_owner.touch()
+                self.wait_for_fixture_gate(root, older_id, "queue-child", older)
+                pid = (root / f"{older_id}.queue-child").read_text().split()[0]
+                second = self.fixture_send(root, newer_id, C, legacy=True, gates="real-queue,scan-queue")["wake"]
+                self.assertEqual(second["state"], "refused_owner")
+                self.assertIn(f"process {pid} ", second["detail"]["reason"])
+                self.assertFalse(second["detail"]["queue_attempted"])
+                self.assertEqual(bridge.get(older_id)["wake"]["state"], "queueing")
+            finally:
+                release_owner.touch()
+                release_queue.touch()
+            first = older.result(timeout=10)["wake"]
+            self.assertEqual(first["state"], "failed")
+            self.assertTrue(first["detail"]["queue_rejected"])
+            self.assertNotEqual(first["id"], second["id"])
+            stored = bridge.get(newer_id)["wake"]
+            for field in ("id", "state", "detail"):
+                self.assertEqual(stored[field], second[field])
+            self.assertEqual([json.loads(line) for line in (root / "queue-effects.jsonl").read_text().splitlines()],
+                             [[older_id, "queue"]])
+            inbox = self.fixture_mcp(root, C, "inbox", unread=True)
+            self.assertEqual({row["id"] for row in inbox if row["read_at"] is None}, {older_id, newer_id})
 
     def test_legacy_exact_sender_on_either_side_of_named_wake_skip(self):
         replacement = [{"id": OTHER, "runtime": "codex", "name_address": NAME, "surface": "shared-server"}]

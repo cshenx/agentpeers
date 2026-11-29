@@ -67,11 +67,12 @@ def main(source, package, actor, message_id, named, outcome, gates):
         if "scan-queue" in gates:
             if argv[0] == "/usr/sbin/lsof":
                 return subprocess.CompletedProcess(argv, 1, "", "")
-            if argv == ["/bin/ps", "-axww", "-o", "pid=,ppid=,command="]:
+            if argv[0] == "/bin/ps" and argv[-1] == "pid=,ppid=,command=":
                 listed.clear()
                 for path in root.glob("*.queue-child"):
                     pid, parent = path.read_text().split()
-                    listed[pid] = (parent, "/bin/sh", f"/bin/sh {path.with_suffix('.codex')} queue --thread {ident}")
+                    args = f"/bin/sh {path.with_suffix('.codex')} queue --thread {ident} --message {wake.WAKE_TEXT}"
+                    listed[pid] = (parent, "/bin/sh", args)
                 if "terminal-owner" in gates:
                     listed["900000"] = ("1", "/fixture/codex", f"/fixture/codex resume {ident}")
                 if owners == 1 and "owner-snapshot" in gates:
@@ -118,10 +119,19 @@ def main(source, package, actor, message_id, named, outcome, gates):
         effect = shlex.quote(json.dumps([message_id, "queue"]))
         effects = shlex.quote(str(root / "queue-effects.jsonl"))
         confirmation = shlex.quote(f"Queued message {message_id}")
+        truncated = shlex.quote("x" * 500)
         ending = {"unconfirmed queue": "", "queue rejection": "exit 2\n", "queue killed": "kill -KILL $$\n",
-                  "queue error with confirmation": f"printf '%s\\n' {confirmation} >&2\nexit 2\n"}
+                  "queue error with confirmation": f"printf '%s\\n' {confirmation} >&2\nexit 2\n",
+                  "queue error with truncated confirmation": f"printf '%s\\n' {truncated} {confirmation}\nexit 2\n"}
+        gate = ""
+        if "queue-child" in gates:
+            running = shlex.quote(str(root / f"{message_id}.queue-child"))
+            release = shlex.quote(str(root / f"{message_id}.release-queue-child"))
+            gate = (f"printf '%s %s\\n' \"$$\" \"$PPID\" > {running}.tmp\n"
+                    f"mv {running}.tmp {running}\n"
+                    f"while [ ! -e {release} ]; do sleep 0.01; done\nrm {running}\n")
         binary.write_text(f"#!/bin/sh\nprintf '%s\\n' {effect} >> {effects}\n"
-                          + ending.get(outcome, f"printf '%s\\n' {confirmation}\n"))
+                          + gate + ending.get(outcome, f"printf '%s\\n' {confirmation}\n"))
         binary.chmod(0o700)
     wake.queue_binary = lambda: str(binary)
     wake.ownership = ownership
@@ -144,26 +154,6 @@ def main(source, package, actor, message_id, named, outcome, gates):
             if "waiting" in gates:
                 (root / f"{message_id}.waiting").touch()
             wait_for_queue(db, ident, deadline)
-
-        if "real-queue" in gates:
-            binary = root / f"{message_id}.codex"
-            if outcome != "missing binary":
-                effect = shlex.quote(json.dumps([message_id, "queue"]))
-                effects = shlex.quote(str(root / "queue-effects.jsonl"))
-                confirmation = shlex.quote(f"Queued message {message_id}")
-                ending = {"unconfirmed queue": "", "queue rejection": "exit 2\n", "queue killed": "kill -KILL $$\n",
-                          "queue error with confirmation": f"printf '%s\\n' {confirmation} >&2\nexit 2\n"}
-                gate = ""
-                if "queue-child" in gates:
-                    running = shlex.quote(str(root / f"{message_id}.queue-child"))
-                    release = shlex.quote(str(root / f"{message_id}.release-queue-child"))
-                    gate = (f"printf '%s %s\\n' \"$$\" \"$PPID\" > {running}.tmp\n"
-                            f"mv {running}.tmp {running}\n"
-                            f"while [ ! -e {release} ]; do sleep 0.01; done\nrm {running}\n")
-                binary.write_text(f"#!/bin/sh\nprintf '%s\\n' {effect} >> {effects}\n"
-                                  + gate + ending.get(outcome, f"printf '%s\\n' {confirmation}\n"))
-                binary.chmod(0o700)
-            wake.queue_binary = lambda: str(binary)
 
         wake._launch_queue = launch
         wake._wait_for_queue = wait
