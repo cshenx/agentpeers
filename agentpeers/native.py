@@ -181,18 +181,22 @@ class AppServer:
         self.proc.stdout.close()
 
 
-def loaded_threads(client):
+def _loaded_thread_pages(client):
     """Only live shared-server threads; never resume or load a stored chat."""
-    found, seen, cursor = set(), set(), None
+    seen, cursor = set(), None
     while True:
         result = client.call("thread/loaded/list", {"cursor": cursor, "limit": 100})
-        found.update(result["data"])
+        yield set(result["data"])
         cursor = result.get("nextCursor")
         if not cursor:
-            return found
+            return
         if cursor in seen:
             raise Unavailable("Codex loaded-thread listing repeated a cursor")
         seen.add(cursor)
+
+
+def loaded_threads(client):
+    return {ident for page in _loaded_thread_pages(client) for ident in page}
 
 
 def shared_threads():
@@ -206,6 +210,7 @@ def send_codex(destination, envelope, *, before_effect=None):
     Fallback is allowed only before submitting any message payload. A closed
     unloaded task is never silently resumed in a new server process.
     """
+    ident = destination["id"].split(":", 1)[1]
     shared_target_loaded = None
     client = SharedServer()
     try:
@@ -215,14 +220,20 @@ def send_codex(destination, envelope, *, before_effect=None):
     if client is not None:
         try:
             try:
-                present = destination["id"].split(":", 1)[1] in loaded_threads(client)
-                shared_target_loaded = present
+                for page in _loaded_thread_pages(client):
+                    if ident in page:
+                        shared_target_loaded = True
             except (Unavailable, OSError, ValueError, KeyError):
+                # An earlier match still verifies identity. Submission requires
+                # a completed scan, and a partial miss leaves state unknown.
                 present = False
+            else:
+                present = shared_target_loaded is True
+                shared_target_loaded = present
             if present:
                 try:
                     params = {
-                        "threadId": destination["id"].split(":", 1)[1], "input": [],
+                        "threadId": ident, "input": [],
                         "toolOutput": {"name": "agentpeers", "output": json.dumps(envelope, ensure_ascii=False)}
                     }
                     if before_effect is not None:
@@ -238,7 +249,9 @@ def send_codex(destination, envelope, *, before_effect=None):
         with Desktop() as desktop:
             return desktop.send(destination, envelope, before_effect=before_effect)
     except Unavailable as exc:
-        raise Unavailable("No AgentPeers receive route: target is not verified loaded on the shared server "
+        shared_reason = ("target was observed on the shared server but the loaded-thread listing did not complete"
+                         if shared_target_loaded is True else "target is not verified loaded on the shared server")
+        raise Unavailable("No AgentPeers receive route: " + shared_reason + " "
                           "and the desktop adapter is unavailable. Native Codex session messaging may still work; "
                           "use it first for Codex-to-Codex within existing authorization. " + str(exc),
                           **{**exc.diagnostics, "session_id": destination["id"],
@@ -280,6 +293,25 @@ def _codex_session_row(row, *, live=False, desktop_note=None):
             "cwd": row.get("cwd"), "status": "live shared server" if live else stored_status}
 
 
+def _exact_loaded_codex_session(client, exact_id):
+    if not exact_id.startswith("codex:"):
+        return []
+    ident = exact_id.removeprefix("codex:")
+    for page in _loaded_thread_pages(client):
+        if ident not in page:
+            continue
+        # The loaded ID already establishes identity. Metadata is best effort.
+        row = {"id": ident}
+        try:
+            thread = client.call("thread/read", {"threadId": ident, "includeTurns": False})["thread"]
+            if thread["id"] == ident:
+                row = thread
+        except (Unavailable, OSError, ValueError, KeyError, TypeError):
+            pass
+        return [_codex_session_row(row, live=True)]
+    return []
+
+
 def codex_sessions(*, exact_id=None):
     """List the complete inventory, or look for evidence of one exact ID."""
     for attempt, budget in enumerate(DISCOVERY_BUDGETS, 1):
@@ -317,14 +349,18 @@ def codex_sessions(*, exact_id=None):
             raise
     else:
         try:
+            if exact_id is not None:
+                return _exact_loaded_codex_session(client, exact_id)
             live = loaded_threads(client)
             for ident in live - rows.keys():
                 rows[ident] = client.call("thread/read", {"threadId": ident, "includeTurns": False})["thread"]
         finally:
             client.__exit__()
-    desktop_note = desktop_unreachable_note() if exact_id is None else None
+    if exact_id is not None:
+        return []
+    desktop_note = desktop_unreachable_note()
     return [_codex_session_row(row, live=row["id"] in live, desktop_note=desktop_note)
-            for row in rows.values() if exact_id is None or "codex:" + row["id"] == exact_id]
+            for row in rows.values()]
 
 
 # Codex desktop builds inspected and found to ship no desktop IPC router: the

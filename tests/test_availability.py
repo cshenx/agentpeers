@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 import uuid
 
 from agentpeers import codex_wake, native
@@ -185,6 +185,110 @@ class AvailabilityJourney(unittest.TestCase):
             stored.assert_called_once()
             server.__exit__.assert_called_once_with(None, None, None)
             shared.assert_not_called()
+
+    def test_partial_loaded_listing_preserves_only_observed_recipient_evidence(self):
+        thread_id = C.split(':')[1]
+        alternate = 'codex:' + uuid.UUID(thread_id).hex.upper()
+        unmatched = 'codex:' + str(uuid.uuid4())
+        first_page = call('thread/loaded/list', {'cursor': None, 'limit': 100})
+        next_page = call('thread/loaded/list', {'cursor': 'page2', 'limit': 100})
+
+        def shared_rpc(method, params):
+            if method == 'thread/read':
+                self.assertEqual(params, {'threadId': thread_id, 'includeTurns': False})
+                raise native.Unavailable('fixture thread metadata unavailable')
+            self.assertEqual(method, 'thread/loaded/list')
+            if params['cursor'] is None:
+                return {'data': [thread_id], 'nextCursor': 'page2'}
+            self.assertEqual(params['cursor'], 'page2')
+            raise TimeoutError('fixture later loaded page timed out')
+
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.dict(os.environ, {'AGENTPEERS_HOME': folder, 'AGENTPEERS_WAKE': 'off'}), \
+             patch.object(native, 'claude_sessions', return_value=[]), \
+             patch.object(native, 'stored_codex_sessions', return_value=[]), \
+             patch.object(native, 'SharedServer') as shared, \
+             patch.object(native, 'Desktop', side_effect=native.Unavailable(
+                 'fixture desktop unavailable', code='desktop_connection_unavailable')) as desktop, Bridge() as bridge:
+            server = shared.return_value
+            server.__enter__.return_value = server
+            server.call.side_effect = shared_rpc
+
+            for recipient, observed in ((alternate, True), (unmatched, None)):
+                with self.subTest(recipient=recipient):
+                    server.call.reset_mock()
+                    sent = bridge.send(A, recipient, 'hello', 'test only')
+                    for receipt in (sent, bridge.get(sent['id'])):
+                        self.assertEqual(receipt['recipient'], recipient)
+                        self.assertEqual(receipt['transport_status'], 'unavailable')
+                        self.assertEqual(receipt['delivery'], 'unavailable')
+                        self.assertTrue(receipt['mailbox_available'])
+                        self.assertIs(receipt['local_recipient_verified'], observed is True)
+                        self.assertIs(receipt['detail']['route_failure']['shared_target_loaded'], observed)
+                        self.assertIsNone(receipt['read_at'])
+                        self.assertIsNone(receipt['wake'])
+                        self.assertEqual('No local recipient was verified' in receipt['delivery_note'],
+                                         observed is None)
+                    self.assertEqual([row['id'] for row in bridge.inbox(recipient, unread=True)], [sent['id']])
+                    hint_probe = [first_page, call('thread/read', {'threadId': thread_id, 'includeTurns': False})]
+                    self.assertEqual(server.call.call_args_list, [first_page, next_page] +
+                                     (hint_probe if observed is True else [first_page, next_page]))
+            self.assertEqual(desktop.call_count, 2)
+
+    def test_exact_loaded_discovery_keeps_match_without_thread_metadata(self):
+        thread_id = C.split(':')[1]
+        with patch.object(native, 'stored_codex_sessions', return_value=[]), \
+             patch.object(native, 'SharedServer') as shared:
+            rpc = shared.return_value.call
+
+            def shared_rpc(method, params):
+                if method == 'thread/read':
+                    raise native.Unavailable('fixture thread metadata unavailable')
+                self.assertEqual(method, 'thread/loaded/list')
+                if params['cursor'] is None:
+                    return {'data': [], 'nextCursor': 'page2'}
+                if params['cursor'] == 'page2':
+                    return {'data': [thread_id], 'nextCursor': 'page3'}
+                raise TimeoutError('fixture later loaded page timed out')
+
+            rpc.side_effect = shared_rpc
+
+            rows = native.codex_sessions(exact_id=C)
+
+            self.assertEqual([row['id'] for row in rows], [C])
+            self.assertIsNone(rows[0]['name_address'])
+            self.assertEqual(rpc.call_args_list, [
+                call('thread/loaded/list', {'cursor': None, 'limit': 100}),
+                call('thread/loaded/list', {'cursor': 'page2', 'limit': 100}),
+                call('thread/read', {'threadId': thread_id, 'includeTurns': False}),
+            ])
+
+    def test_partial_loaded_listing_refuses_name_even_with_a_known_candidate(self):
+        thread_id = C.split(':')[1]
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.dict(os.environ, {'AGENTPEERS_HOME': folder, 'AGENTPEERS_WAKE': 'off'}), \
+             patch.object(native, 'claude_sessions', return_value=[{'id': A, 'runtime': 'claude',
+                          'name_address': 'fixture'}]), \
+             patch.object(native, 'stored_codex_sessions', return_value=[{'id': thread_id, 'name': 'fixture'}]), \
+             patch.object(native, 'SharedServer') as shared, patch.object(native, 'Desktop') as desktop, \
+             patch.object(native, 'send_claude') as send_claude, Bridge() as bridge:
+            rpc = shared.return_value.call
+            rpc.side_effect = [{'data': [thread_id], 'nextCursor': 'page2'}, TimeoutError('fixture')]
+
+            receipt = bridge.send(A, 'fixture', 'hello', 'test only')
+
+            self.assertFalse(receipt['mailbox_available'])
+            self.assertFalse(receipt['submission_attempted'])
+            self.assertIsNone(receipt['recipient'])
+            self.assertIsNone(receipt['wake'])
+            self.assertEqual(receipt['detail']['route_failure'],
+                             {'code': 'name_discovery_incomplete', 'runtime': 'codex'})
+            self.assertEqual(rpc.call_args_list, [
+                call('thread/loaded/list', {'cursor': None, 'limit': 100}),
+                call('thread/loaded/list', {'cursor': 'page2', 'limit': 100}),
+            ])
+            desktop.assert_not_called()
+            send_claude.assert_not_called()
 
     def test_exact_id_without_local_evidence_is_saved_without_claiming_recipient(self):
         other_codex = 'codex:' + str(uuid.uuid4())
