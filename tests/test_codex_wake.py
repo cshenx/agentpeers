@@ -969,6 +969,87 @@ class WakeOnSend(Base):
 
 
 class LaunchOverlap(Base):
+    def test_native_route_delays_reservation_past_earlier_queue_return(self):
+        cases = (("queued", "before return", "initial_skipped"),
+                 ("queued", "after return", "queued"),
+                 ("queued", "both", "queued"),
+                 ("queue rejection", "before return", "queued"),
+                 ("unconfirmed queue", "before return", "initial_skipped"))
+        for outcome, assignment, expected in cases:
+            with self.subTest(outcome=outcome, assignment=assignment), \
+                 tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 ThreadPoolExecutor(max_workers=2) as workers:
+                root = Path(directory)
+                older_id, newer_id = str(uuid.uuid4()), str(uuid.uuid4())
+                release_queue = root / f"{older_id}.release-queue-child"
+                release_open = root / f"{older_id}.release-opening"
+                release_assignment = root / f"{newer_id}.release-preassignment"
+                release_delivery = root / f"{newer_id}.releasedelivery"
+                release_owner = root / f"{newer_id}.release1"
+                unread_ids = {older_id, newer_id}
+                codex_wake.turn_on(bridge.db, C)
+                older = workers.submit(self.fixture_send, root, older_id, C, outcome=outcome,
+                                       gates="real-queue,queue-child,before-enqueue,opening")
+                try:
+                    self.wait_for_fixture_gate(root, older_id, "queue-child", older)
+                    inbox = self.fixture_mcp(root, C, "inbox", unread=True)
+                    self.assertEqual([row["id"] for row in inbox], [older_id])
+
+                    gates = "real-queue,delivery"
+                    if assignment == "after return":
+                        gates += ",preassignment"
+                    elif assignment == "both":
+                        gates += ",1"
+                    newer = workers.submit(self.fixture_send, root, newer_id, C, gates=gates)
+                    if assignment == "after return":
+                        self.wait_for_fixture_gate(root, newer_id, "preassignment", newer)
+                        self.assertIsNone(bridge.get(newer_id)["recipient"])
+                        release_queue.touch()
+                        self.wait_for_fixture_gate(root, older_id, "opening", older)
+                        release_assignment.touch()
+                    self.wait_for_fixture_gate(root, newer_id, "delivery", newer)
+                    saved = bridge.get(newer_id)
+                    self.assertEqual(saved["recipient"], C)
+                    self.assertIsNone(saved["read_at"])
+                    self.assertIsNone(saved["wake"])
+
+                    release_queue.touch()
+                    if assignment == "both":
+                        self.wait_for_fixture_gate(root, older_id, "opening", older)
+                        release_delivery.touch()
+                        self.wait_for_fixture_owner(root, newer_id, 1, newer)
+                        late_id = str(uuid.uuid4())
+                        unread_ids.add(late_id)
+                        shared = self.fixture_send(root, late_id, C, gates="real-queue")["wake"]
+                        self.assertTrue(shared["coalesced"])
+                        self.assertEqual(shared["id"], bridge.get(newer_id)["wake"]["id"])
+                    release_open.touch()
+                    first = older.result(timeout=10)["wake"]
+                    release_delivery.touch()
+                    release_owner.touch()
+                    wake = newer.result(timeout=10)["wake"]
+                finally:
+                    for gate in (release_queue, release_open, release_assignment, release_delivery, release_owner):
+                        gate.touch()
+
+                self.assertLess(first["detail"]["queue_returned_at"], wake["queued_at"])
+                self.assertEqual(wake["state"], expected, wake)
+                if expected == "initial_skipped":
+                    self.assertEqual(wake["detail"]["reason"], codex_wake.EARLIER_CHECKED)
+                effects = [[older_id, "queue"]]
+                if outcome == "queued":
+                    effects.append([older_id, "open"])
+                if expected == "queued":
+                    effects.extend([[newer_id, "queue"], [newer_id, "open"]])
+                actual = (root / "queue-effects.jsonl").read_text().splitlines()
+                self.assertEqual([json.loads(line) for line in actual], effects)
+                reused = self.fixture_send(root, newer_id, C, gates="real-queue")
+                self.assertTrue(reused["reused_id"])
+                self.assertEqual(reused["wake"], wake)
+                inbox = self.fixture_mcp(root, C, "inbox", unread=True)
+                self.assertEqual({row["id"] for row in inbox}, unread_ids)
+
     def test_inbox_after_claim_checks_when_the_earlier_queue_returned(self):
         cases = (("postclaim", "queued", "queued", "initial_skipped", False, False),
                  ("postclaim", "queue rejection", "failed", "queued", False, False),

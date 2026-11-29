@@ -122,6 +122,8 @@ def setup(db):
         id TEXT PRIMARY KEY, chat TEXT NOT NULL, created REAL NOT NULL, state TEXT NOT NULL, detail TEXT)""")
     db.execute("""CREATE TABLE IF NOT EXISTS message_wakes (
         message_id TEXT PRIMARY KEY, wake_id TEXT NOT NULL, coalesced INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS wake_message_assignments (
+        message_id TEXT PRIMARY KEY, assigned_at REAL NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS wake_held (message_id TEXT PRIMARY KEY)""")
     db.execute("""CREATE TABLE IF NOT EXISTS inbox_reads (chat TEXT PRIMARY KEY, read_at REAL NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS codex_inbox_reads (chat TEXT PRIMARY KEY, read_at REAL NOT NULL)""")
@@ -292,9 +294,10 @@ EXACT_ROUTE = "codex_session_key(m.recipient)=? AND codex_session_key(mr.request
 
 def _uncollected_messages(db, wake):
     # Messages stored before route metadata used the mailbox address directly.
-    return db.execute("SELECT coalesce(mr.requested_to,m.recipient) "
+    return db.execute("SELECT coalesce(mr.requested_to,m.recipient),a.assigned_at "
                       "FROM message_wakes w JOIN messages m ON m.id=w.message_id "
                       "LEFT JOIN message_routes mr ON mr.message_id=m.id "
+                      "LEFT JOIN wake_message_assignments a ON a.message_id=m.id "
                       "WHERE w.wake_id=? AND " + UNCOLLECTED, (wake,))
 
 
@@ -621,27 +624,27 @@ def _queues_during_ownership_check(db, chat, since, queue_process_seen):
                 yield row
 
 
-def _earlier_queue_could_cover(row, reserved_at, before_exec, overlapping):
+def _earlier_queue_could_cover(row, assigned_at, before_exec, overlapping):
     checked_at = row["checked_at"]
     if checked_at is None:
         # For an old client we only have evidence from the ownership scan.
         return row["id"] in overlapping
-    if checked_at >= reserved_at or row["id"] in before_exec:
-        return True
+    known_overlap = checked_at >= assigned_at or row["id"] in before_exec
     if row["state"] == "queueing":
         # The CLI may have exited while this sender was scanning ownership.
         # Wait for its result even if there is no longer a queue process to see.
-        return bool(row["started"])
+        return known_overlap or bool(row["started"])
     try:
         detail = json.loads(row["detail"])
     except (TypeError, ValueError):
-        return False
-    if not isinstance(detail, dict) or detail.get("queue_attempted") is not True:
-        return False
-    # Compare against the queue command's return, even if the app link took
-    # longer. An uncertain command without a return uses its recorded outcome.
-    ended = detail.get("queue_returned_at", detail.get("finished_at"))
-    return isinstance(ended, (int, float)) and ended >= reserved_at
+        return known_overlap
+    if isinstance(detail, dict) and detail.get("queue_attempted") is True:
+        # The queue return bounds coverage even when the app link took longer
+        # and later mail joined the pending reservation after the queue returned.
+        ended = detail.get("queue_returned_at", detail.get("finished_at"))
+        if isinstance(ended, (int, float)):
+            return ended >= assigned_at
+    return known_overlap
 
 
 def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), can_wait, overlapping):
@@ -669,31 +672,34 @@ def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), can_wait, ov
     if db.execute("SELECT 1 FROM codex_inbox_reads WHERE chat=? AND read_at>=?",
                   (chat, current["created"])).fetchone():
         return COLLECTED
-    only_retired = False
-    for (requested_to,) in _uncollected_messages(db, wake):
-        if route_key(requested_to) not in retired:
-            # A rejection lets this wake queue even if the earlier attempt
-            # could have covered it. A queue without tracking needs scan evidence.
-            placeholders = ",".join("?" for _ in overlapping)
-            earlier = db.execute(competing + "AND (s.created,s.rowid)<(?,?) "
-                                 f"AND s.created>=? AND (q.checked_at IS NOT NULL OR s.id IN ({placeholders}))",
-                                 (*order, current["created"] - COALESCE_SECONDS, *overlapping)).fetchall()
-            before_exec = {row[0] for row in db.execute(
-                "SELECT earlier_wake_id FROM wake_queue_overlaps WHERE wake_id=?", (wake,))}
-            covering = (row for row in earlier
-                        if _earlier_queue_could_cover(row, current["created"], before_exec, overlapping))
-            reason, pending_earlier = _queue_conflict(db, covering, EARLIER_CHECKED, now)
-            if reason:
-                return reason
-            pending = pending_earlier or pending_newer
-            if pending is not None:
-                untracked = pending["sender_pid"] is None
-                if can_wait(untracked):
-                    raise _WaitForQueue(pending["id"], untracked)
-                return UNTRACKED_QUEUE_UNRESOLVED if untracked else QUEUE_UNRESOLVED
-            return None
-        only_retired = True
-    if only_retired:
+    uncollected = _uncollected_messages(db, wake).fetchall()
+    # An earlier queue must be able to cover every eligible message. A native
+    # route attempt can delay reservation long after assignment to the inbox.
+    # Older senders recorded no assignment time, so retain their reservation cutoff.
+    assigned_at = max((assigned_at if assigned_at is not None else current["created"]
+                       for requested_to, assigned_at in uncollected if route_key(requested_to) not in retired),
+                      default=None)
+    if assigned_at is not None:
+        # A definite rejection leaves this wake eligible. A queue without launch
+        # tracking needs evidence from the ownership scan.
+        placeholders = ",".join("?" for _ in overlapping)
+        earlier = db.execute(competing + "AND (s.created,s.rowid)<(?,?) "
+                             f"AND s.created>=? AND (q.checked_at IS NOT NULL OR s.id IN ({placeholders}))",
+                             (*order, current["created"] - COALESCE_SECONDS, *overlapping)).fetchall()
+        before_exec = {row[0] for row in db.execute(
+            "SELECT earlier_wake_id FROM wake_queue_overlaps WHERE wake_id=?", (wake,))}
+        covering = (row for row in earlier if _earlier_queue_could_cover(row, assigned_at, before_exec, overlapping))
+        reason, pending_earlier = _queue_conflict(db, covering, EARLIER_CHECKED, now)
+        if reason:
+            return reason
+        pending = pending_earlier or pending_newer
+        if pending is not None:
+            untracked = pending["sender_pid"] is None
+            if can_wait(untracked):
+                raise _WaitForQueue(pending["id"], untracked)
+            return UNTRACKED_QUEUE_UNRESOLVED if untracked else QUEUE_UNRESOLVED
+        return None
+    if uncollected:
         return "only messages addressed to retired routes remained for this wake"
     unread = db.execute("SELECT 1 FROM message_wakes w JOIN messages m ON m.id=w.message_id "
                         "WHERE w.wake_id=? AND m.read_at IS NULL LIMIT 1", (wake,)).fetchone()
@@ -995,6 +1001,7 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
                 db.execute("UPDATE messages SET detail=? WHERE id=?", (json.dumps(detail), message_id))
             return None
         now = time.time()
+        db.execute("INSERT OR IGNORE INTO wake_message_assignments VALUES (?,?)", (message_id, assigned_at))
         current = outstanding(db, chat, now)
         if current is not None:
             if current["state"] not in OUTSTANDING:

@@ -57,6 +57,11 @@ def main(source, package, actor, message_id, named, outcome, gates):
         raise native.Unavailable("fixture has no live route", code="desktop_ipc_unsupported",
                                  live_delivery_attempted=False)
 
+    def receive_route(sender):
+        if "preassignment" in gates:
+            hold(root, message_id, "preassignment", "release-preassignment")
+        return {"session_id": sender, "status": "available"}
+
     def command(argv, **kwargs):
         ident = chat.split(":", 1)[1]
         if argv[0] == sys.executable and len(argv) > 3 and Path(argv[3]).name == "_wake_queue.py":
@@ -110,7 +115,7 @@ def main(source, package, actor, message_id, named, outcome, gates):
     native.claude_sessions = lambda: []
     native.codex_sessions = lambda **kwargs: (
         [{"id": chat, "runtime": "codex", "name_address": named, "surface": "shared-server"}] if named else [])
-    native.receive_route = lambda sender: {"session_id": sender, "status": "available"}
+    native.receive_route = receive_route
     native.send_codex = no_route
     if "scan-queue" in gates or "scan-host" in gates:
         native.codex_desktop_app = lambda: {"path": "/Fixture/ChatGPT.app"}
