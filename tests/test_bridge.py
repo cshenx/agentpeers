@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from agentpeers.core import Bridge, resolve_actor
+from agentpeers.core import Bridge, MAX_ACKNOWLEDGMENTS, resolve_actor
 from agentpeers import native
 from agentpeers.mcp import serve, dispatch
 
@@ -79,6 +79,122 @@ class BridgeJourney(unittest.TestCase):
         self.assertFalse(second["submission_attempted"])
         with self.assertRaises(ValueError):
             self.bridge.send(C, A, "changed payload", SCOPE, ident=ident)
+
+    def test_batch_acknowledgment_requires_each_explicit_authorized_id(self):
+        with patch.object(native, "claude_sessions", return_value=[{"id": A}]), \
+             patch.object(native, "send_claude", return_value={"transport": "fixture"}):
+            first, second, omitted = [self.bridge.send(C, A, body, SCOPE)["id"]
+                                      for body in ("first", "second", "omitted")]
+        with patch.object(native, "send_codex", return_value={"transport": "fixture"}):
+            foreign = self.bridge.send(A, C, "other mailbox", SCOPE)["id"]
+        self.assertEqual({row["id"] for row in self.bridge.inbox(A, unread=True)}, {first, second, omitted})
+
+        def call_batch(ids):
+            request = {"id": 1, "method": "tools/call", "params": {
+                "name": "acknowledge_many", "arguments": {"ids": ids}}}
+            output = io.StringIO()
+            with patch("sys.stdin", io.StringIO(json.dumps(request) + "\n")), patch("sys.stdout", output):
+                serve(A)
+            return json.loads(output.getvalue())["result"]
+
+        for ids in ([first, foreign], [first, str(uuid.uuid4())]):
+            with self.subTest(ids=ids):
+                self.assertTrue(call_batch(ids)["isError"])
+        self.assertIsNone(self.bridge.get(first)["read_at"])
+        self.assertIsNone(self.bridge.get(foreign)["read_at"])
+
+        self.bridge.db.execute("""CREATE TRIGGER fail_second_receipt BEFORE UPDATE OF read_by ON message_routes
+            WHEN OLD.message_id IN (SELECT id FROM messages WHERE body = 'second')
+            BEGIN SELECT RAISE(ABORT, 'fixture receipt failure'); END""")
+        failed = call_batch([first, second])
+        self.assertTrue(failed["isError"])
+        self.assertIn("fixture receipt failure", failed["content"][0]["text"])
+        for ident in (first, second):
+            row = self.bridge.get(ident)
+            self.assertIsNone(row["read_at"])
+            self.assertIsNone(row["read_by"])
+        self.bridge.db.execute("DROP TRIGGER fail_second_receipt")
+
+        result = call_batch([second, first])
+        self.assertFalse(result.get("isError", False))
+        receipts = json.loads(result["content"][0]["text"])
+        self.assertEqual([receipt["id"] for receipt in receipts], [second, first])
+        for receipt in receipts:
+            self.assertEqual(set(receipt), {"id", "read_at", "read_by"})
+            status = self.bridge.get(receipt["id"])
+            self.assertEqual((status["delivery"], status["transport_status"]), ("read", "submitted"))
+            self.assertEqual(receipt["read_at"], status["read_at"])
+            self.assertEqual(receipt["read_by"], A)
+        self.assertEqual(json.loads(call_batch([second, first])["content"][0]["text"]), receipts)
+        self.assertEqual([row["id"] for row in self.bridge.inbox(A, unread=True)], [omitted])
+
+    def test_codex_uuid_spellings_share_one_mailbox_without_rewriting_rows(self):
+        uid = uuid.UUID("a1b2c3d4-1234-4567-8901-123456789abc")
+        canonical = "codex:" + str(uid)
+        alias = "codex:" + uid.hex.upper()
+        legacy_sender = "codex:" + C[6:].replace("-", "")
+        wrong_runtime = "claude:" + str(uid)
+        legacy_ids = []
+        with self.bridge.db:
+            for spelling in (alias, "codex:" + uid.hex, "codex:" + uid.urn, "codex:{" + str(uid) + "}"):
+                ident = str(uuid.uuid4())
+                legacy_ids.append(ident)
+                self.bridge.db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,NULL,NULL)",
+                                       (ident, legacy_sender, spelling, "legacy", SCOPE, None, 1, "submitted"))
+                self.bridge.db.execute("INSERT INTO message_routes(message_id,requested_to) VALUES (?,?)",
+                                       (ident, spelling))
+
+        with patch.object(native, "send_codex", return_value={"transport": "fixture"}) as submit:
+            current = self.bridge.send(A, alias, "new row", SCOPE)
+            stored = self.bridge.db.execute("SELECT id FROM messages WHERE recipient=? AND read_at IS NULL",
+                                            (alias,))
+            self.assertIn(current["id"], {row[0] for row in stored})
+            self.assertEqual((current["recipient"], current["requested_to"]), (alias, alias))
+            self.assertEqual(submit.call_args.args[0]["id"], canonical)
+            self.assertEqual(submit.call_args.args[1]["to"], canonical)
+            self.assertEqual(submit.call_args.args[1]["requested_to"], alias)
+            unrelated = self.bridge.send(A, C, "other mailbox", SCOPE)
+            expected = {*legacy_ids, current["id"]}
+            for actor in (canonical, alias, "codex:" + uid.urn):
+                with self.subTest(actor=actor):
+                    rows = dispatch("inbox", {"unread": True, "sender": actor}, actor=canonical)
+                    self.assertEqual({row["id"] for row in rows}, expected)
+                    self.assertEqual({row["id"] for row in self.bridge.inbox(actor, unread=True)}, expected)
+            for actor in (C, wrong_runtime):
+                self.assertTrue(expected.isdisjoint(row["id"] for row in self.bridge.inbox(actor)))
+                with self.assertRaises(ValueError):
+                    self.bridge.ack(current["id"], actor)
+                with self.assertRaises(ValueError):
+                    self.bridge.reply(legacy_ids[0], actor, "not addressed")
+            with self.assertRaises(ValueError):
+                self.bridge.ack_many([legacy_ids[0], unrelated["id"]], alias)
+            self.assertIsNone(self.bridge.get(legacy_ids[0])["read_at"])
+
+            receipts = self.bridge.ack_many([legacy_ids[0], current["id"]], alias)
+            self.assertEqual(self.bridge.ack_many([legacy_ids[0], current["id"]], canonical), receipts)
+            original = self.bridge.get(legacy_ids[0])
+            self.assertEqual((original["recipient"], original["requested_to"], original["read_by"]),
+                             (alias, alias, alias))
+            self.assertEqual(self.bridge.get(current["id"])["replacement"], {})
+            reply = self.bridge.reply(legacy_ids[1], canonical, "read and replied")
+            self.assertEqual((reply["requested_to"], reply["recipient"], reply["scope"]),
+                             (legacy_sender, legacy_sender, SCOPE))
+            self.assertEqual(submit.call_args.args[0]["id"], C)
+            self.assertEqual(self.bridge.get(legacy_ids[1])["read_by"], canonical)
+            self.assertEqual(submit.call_count, 3)
+
+    def test_legacy_codex_sender_can_reuse_receipt_without_routing_again(self):
+        alias = "codex:" + uuid.UUID(C[6:]).hex
+        with patch.object(native, "claude_sessions", return_value=[{"id": A}]), \
+             patch.object(native, "send_claude", return_value={"transport": "fixture"}) as submit:
+            original = self.bridge.send(alias, A, "body", SCOPE)
+            reused = self.bridge.send(C, A, "body", SCOPE, ident=original["id"])
+            self.assertEqual(reused["sender"], alias)
+            self.assertTrue(reused["reused_id"])
+            self.assertFalse(reused["submission_attempted"])
+            with self.assertRaisesRegex(ValueError, "different content"):
+                self.bridge.send("claude:" + C[6:], A, "body", SCOPE, ident=original["id"])
+            submit.assert_called_once()
 
     def test_absent_recipient_is_unavailable_and_unread(self):
         with patch.object(native, "claude_sessions", return_value=[]):
@@ -262,6 +378,37 @@ class NativeContracts(unittest.TestCase):
         self.assertIn("No message created or submitted", error)
         self.assertEqual(pong, {"jsonrpc": "2.0", "id": 2, "result": {}})
         bridge.assert_not_called()
+
+    def test_mcp_malformed_acknowledgment_batches_never_open_mailbox(self):
+        cases = {"empty": [], "duplicate": ["first", "first"], "non-string": ["first", {}],
+                 "empty-string": ["first", ""],
+                 "oversize": [str(i) for i in range(MAX_ACKNOWLEDGMENTS + 1)]}
+        requests = [{"id": case, "method": "tools/call", "params": {
+            "name": "acknowledge_many", "arguments": {"ids": ids}}} for case, ids in cases.items()]
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="pb-") as home, \
+             patch.dict(os.environ, {"AGENTPEERS_HOME": home}), \
+             patch("sys.stdin", io.StringIO("\n".join(map(json.dumps, requests)))), patch("sys.stdout", output), \
+             patch("agentpeers.mcp.Bridge", wraps=Bridge) as bridge, \
+             patch("agentpeers.mcp.resolve_actor", wraps=resolve_actor) as actor:
+            serve(A)
+            self.assertEqual(list(Path(home).iterdir()), [])
+        bridge.assert_not_called()
+        actor.assert_not_called()
+
+        responses = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([response["id"] for response in responses], list(cases))
+        for response in responses:
+            with self.subTest(case=response["id"]):
+                result = response["result"]
+                self.assertTrue(result["isError"])
+                failure = result["structuredContent"]
+                self.assertEqual(failure["code"], "invalid_arguments")
+                self.assertEqual(failure["stage"], "validation")
+                self.assertEqual(failure["fields"], ["ids"])
+                self.assertFalse(failure["message_created"])
+                self.assertFalse(failure["submission_attempted"])
+                self.assertEqual(json.loads(result["content"][0]["text"]), failure)
 
     def test_oversized_mcp_request_does_not_kill_server(self):
         output = io.StringIO()

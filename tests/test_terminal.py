@@ -73,6 +73,19 @@ class TerminalJourney(unittest.TestCase):
             self.assertEqual(client.call.call_count, 2)
             desktop.assert_not_called()
 
+    def test_started_turn_without_mailbox_collection_leaves_no_read_receipt(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"AGENTPEERS_HOME": home}), \
+             patch.object(native, "SharedServer") as shared, Bridge() as bridge:
+            client = shared.return_value
+            client.call.side_effect = [{"data": [C.split(":")[1]]}, {"turn": {"id": "started"}}]
+            message = bridge.send(A, C, "saved message", SCOPE)
+            self.assertEqual(client.call.call_args.args[0], "turn/start")
+            with Bridge() as reader:
+                status = reader.get(message["id"])
+                self.assertEqual(status["delivery"], "submitted")
+                self.assertIsNone(status["read_at"])
+                self.assertIsNone(status["read_by"])
+
     def test_unloaded_task_is_never_resumed_and_remains_unread(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"AGENTPEERS_HOME": home}), \
              patch.object(native, "SharedServer") as shared, \
@@ -153,7 +166,7 @@ class TerminalJourney(unittest.TestCase):
             message = bridge.send(A, C, "only for C", SCOPE)
             requests = [
                 {"id": 1, "method": "tools/call", "params": {"name": "inbox", "arguments": {},
-                 "_meta": {"threadId": C.split(":")[1], "sessionId": other.split(":")[1]}}},
+                 "_meta": {"threadId": uuid.UUID(C[6:]).hex, "sessionId": other.split(":")[1]}}},
                 {"id": 2, "method": "tools/call", "params": {"name": "acknowledge", "arguments": {"id": message["id"]},
                  "_meta": {"threadId": other.split(":")[1]}}},
                 {"id": 3, "method": "tools/call", "params": {"name": "acknowledge", "arguments": {"id": message["id"]},
@@ -170,6 +183,14 @@ class TerminalJourney(unittest.TestCase):
             self.assertTrue(replies[1]["isError"])
             self.assertEqual(json.loads(replies[2]["content"][0]["text"])["delivery"], "read")
             self.assertTrue(replies[3]["isError"])
+
+            output = io.StringIO()
+            with patch("sys.stdin", io.StringIO("\n".join(map(json.dumps, requests[:2])))), \
+                 patch("sys.stdout", output):
+                serve(C)
+            inbox, denied = [json.loads(line)["result"] for line in output.getvalue().splitlines()]
+            self.assertEqual(json.loads(inbox["content"][0]["text"])[0]["id"], message["id"])
+            self.assertIn("differs from this server's bound session", denied["content"][0]["text"])
 
     def test_plugin_connection_version_changes_with_plugin_version(self):
         from agentpeers import __version__

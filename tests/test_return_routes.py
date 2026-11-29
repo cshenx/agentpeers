@@ -31,6 +31,7 @@ class ReturnJourney(unittest.TestCase):
         def deliver(target, envelope, *, before_effect=None):
             saved = self.bridge.get(envelope['id'])
             self.assertEqual(saved['return_route'], self.route)
+            self.assertTrue(saved['local_recipient_verified'])
             self.assertEqual(envelope['return_route'], self.route)
             self.assertTrue(envelope['warnings'])
             return {'transport': 'fixture'}
@@ -65,7 +66,7 @@ class ReturnJourney(unittest.TestCase):
             reply = self.bridge.reply(request['id'], A, 'Built; review pending')
         self.assertEqual(reply['transport_status'], 'unavailable')
         self.assertTrue(reply['mailbox_available'])
-        self.assertIn('not yet read', reply['delivery_note'])
+        self.assertIn('No read has been acknowledged', reply['delivery_note'])
         self.assertNotIn('Session ID ended', reply['detail']['reason'])
         pending = self.bridge.get(request['id'])['replies'][0]
         self.assertEqual(pending['id'], reply['id'])
@@ -86,7 +87,8 @@ class ReturnJourney(unittest.TestCase):
         row = self.bridge.get(request['id'])
         self.assertIsNone(row['return_route'])
         self.assertTrue(row['mailbox_available'])
-        self.assertIn('Saved in the recipient',row['delivery_note'])
+        self.assertFalse(row['local_recipient_verified'])
+        self.assertIn('Saved locally under the exact session ID', row['delivery_note'])
         self.assertEqual(row['detail']['reason'],'Session ID ended or is unavailable')
         self.assertIsNone(row['read_at'])
 
@@ -117,10 +119,18 @@ class ReturnJourney(unittest.TestCase):
                                 capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual(json.loads(result.stdout)['replies'][0]['id'],reply['id'])
+        result = subprocess.run([sys.executable, '-m', 'agentpeers', 'status', reply['id']],
+                                cwd=Path(__file__).resolve().parent.parent,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        cli_receipt = json.loads(result.stdout)
+        self.assertTrue(cli_receipt['mailbox_available'])
+        self.assertFalse(cli_receipt['local_recipient_verified'])
+        self.assertIn('Saved locally under the exact session ID', cli_receipt['delivery_note'])
         self.assertIsNone(self.bridge.get(reply['id'])['read_at'])
         status = dispatch('message_status',{'id':reply['id']})
         self.assertTrue(status['mailbox_available'])
-        self.assertIn('not yet read',status['delivery_note'])
+        self.assertIn('No read has been acknowledged', status['delivery_note'])
 
 
 class CandidateChecks(unittest.TestCase):

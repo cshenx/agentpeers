@@ -9,6 +9,7 @@ from unittest.mock import Mock, call, patch
 import uuid
 
 from agentpeers import native
+from agentpeers.addressing import resolve_name
 from agentpeers.core import Bridge
 from agentpeers.mcp import InvalidArguments, dispatch, serve
 
@@ -68,7 +69,7 @@ class Resilience(unittest.TestCase):
             shared.return_value.__enter__.side_effect = FileNotFoundError('no shared server socket')
             result = native.codex_sessions()
         self.assertEqual(result[0]['id'], C)
-        self.assertEqual(stored.call_args_list, [call(12), call(6)])
+        self.assertEqual(stored.call_args_list, [call(12, exact_id=None), call(6, exact_id=None)])
         send.assert_not_called()
 
     def test_stalled_initialization_is_replaced_by_new_read_only_process(self):
@@ -138,7 +139,7 @@ for line in sys.stdin:
         with patch.object(native, 'stored_codex_sessions', side_effect=native.Unavailable('permission denied')) as stored:
             with self.assertRaisesRegex(native.Unavailable, 'permission denied'):
                 native.codex_sessions()
-            stored.assert_called_once_with(12)
+            stored.assert_called_once_with(12, exact_id=None)
 
     def test_known_exact_recipient_still_works_after_discovery_failure(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {'AGENTPEERS_HOME': home}), \
@@ -174,6 +175,35 @@ for line in sys.stdin:
             shared.return_value.__enter__.side_effect = FileNotFoundError('no shared server socket')
             result = native.codex_sessions()
         self.assertEqual([row['id'] for row in result], [C])
+
+    def test_later_page_timeout_leaves_unmatched_exact_id_and_named_route_unknown(self):
+        other = 'codex:' + str(uuid.uuid4())
+        page = {'data': [{'id': C.split(':')[1], 'name': 'fixture'}], 'nextCursor': 'page2'}
+        for exact_id in (other, None):
+            with self.subTest(exact_id=exact_id), patch.object(native, 'AppServer') as saved, \
+                 patch.object(native, 'claude_sessions', return_value=[]), \
+                 patch.object(native, 'SharedServer') as shared:
+                rpc = saved.return_value.__enter__.return_value.call
+                rpc.side_effect = [page, timed_out(), page, timed_out()]
+                with self.assertRaises(native.Unavailable) as raised:
+                    if exact_id is None:
+                        resolve_name('fixture')
+                    else:
+                        native.codex_sessions(exact_id=exact_id)
+                failure = raised.exception
+                if exact_id is None:
+                    self.assertEqual(failure.diagnostics, {'code': 'name_discovery_incomplete', 'runtime': 'codex'})
+                    failure = failure.__cause__
+                self.assertEqual(failure.diagnostics, {
+                    'code': 'codex_discovery_timeout', 'stage': 'discovery', 'attempts': 2,
+                    'session_state': 'unknown', 'submission_attempted': False,
+                })
+                self.assertEqual([c.kwargs['timeout'] for c in saved.call_args_list], [12, 6])
+                self.assertEqual(rpc.call_args_list, [
+                    call('thread/list', {'limit': 100, 'archived': False}),
+                    call('thread/list', {'limit': 100, 'archived': False, 'cursor': 'page2'}),
+                ] * 2)
+                shared.assert_not_called()
 
 
 if __name__ == '__main__':
