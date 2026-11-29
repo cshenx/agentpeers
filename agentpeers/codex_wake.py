@@ -43,12 +43,15 @@ DISCLOSURE = ("Wake is off unless turned on for a chat. When it is on for a Code
               "terminal, or that chat itself; never a sender). Turn off: agentpeers wake off <chat>, "
               "agentpeers wake off --all, or AGENTPEERS_WAKE=off, which overrides everything.")
 
-# A wake still waiting for its chat to read the mailbox collects later messages
-# too. Past this age it no longer blocks a new wake, so a lost wake cannot
-# leave later messages without one.
+# Later messages can share a wake while the chat has yet to check its inbox.
+# Past this age a lost wake no longer blocks a new one.
 COALESCE_SECONDS = 3600
 OUTSTANDING = ("queueing", "queued", "uncertain")
 QUEUED = re.compile(r"Queued message ([0-9a-fA-F-]{36})")
+# ps flattens argv. Match complete UUIDs even next to quotes, option separators,
+# or the colon of a URN, while excluding fragments of longer identifiers.
+COMMAND_UUID = re.compile(r"(?<!\w)(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9a-f]{32})(?!\w)",
+                          re.IGNORECASE)
 RECEIPTS = {"queueing": "saved unread; wake not yet confirmed", "queued": "saved unread; wake queued",
             "uncertain": "saved unread; wake uncertain, not retried",
             "link_failed": "saved unread; wake queued but the app link failed, not retried",
@@ -57,6 +60,13 @@ RECEIPTS = {"queueing": "saved unread; wake not yet confirmed", "queued": "saved
             "refused_uncertain": "saved unread; not woken: who owns this chat could not be verified",
             "refused_retired": "saved unread; not woken: the chat is retired",
             "refused_retirement_unverified": "saved unread; not woken: retirement settings could not be verified"}
+COALESCED_NOTES = {
+    "queueing": "The earlier wake outcome is still pending.",
+    "queued": "The signal was queued and the app link was requested. The signal asks the chat to check its inbox.",
+    "uncertain": "The earlier wake outcome is uncertain.",
+    "failed": "The earlier wake failed.",
+    "link_failed": "The signal was queued. The app link request failed.",
+}
 
 
 def overridden():
@@ -195,7 +205,7 @@ def record_inbox_read(db, chat):
 
 
 def outstanding(db, chat, now):
-    """The newest wake for this chat that will still collect a message saved now, or None.
+    """The newest wake that a message saved for this chat can share, or None.
 
     A wake stops covering new messages once its chat reads its inbox (it may
     already be past that read), once every message it covers is read, or after
@@ -269,14 +279,27 @@ def rollout(ident):
     return found[0]
 
 
+def is_sender_shell(pid, ancestry, processes):
+    parent, command = processes[pid]
+    if pid not in ancestry and (parent not in ancestry or command != processes[parent][1]):
+        return False
+    info = process(pid)
+    if not info or info[0] != parent or info[1] not in {"/bin/sh", "/bin/bash", "/bin/zsh"}:
+        return False
+    # A shell can fork a subshell that inherits its command, alongside the sender.
+    # For that case, verify the wrapper's parent link and the shared executable too.
+    return pid in ancestry or process(parent) == (processes[parent][0], info[1])
+
+
 def ownership(ident):
     """Refuse unless only the desktop app (or nothing) holds the chat. Fails safe on any doubt.
 
     Two independent views: processes holding the chat's rollout file (lsof),
     and processes naming the chat on their command line (a terminal resume).
-    The sender and verified ancestor shells can name the chat without claiming
-    it. Every file holder and other naming process must belong to the desktop app. Once a
-    signal is queued, any process that has the chat loaded may run it. Codex
+    The sender, verified ancestor shells and their verified forked copies can name
+    the chat without claiming it. Every file holder and other naming process must
+    belong to the desktop app. Once a signal is queued, any process that has the
+    chat loaded may run it. Codex
     offers no lock an outside tool can hold, so a process can start and load
     the chat between this check and the queue call. The receipt records both times.
     """
@@ -286,7 +309,9 @@ def ownership(ident):
     path = rollout(ident)
     try:
         held = subprocess.run(["/usr/sbin/lsof", "-t", "--", str(path)], capture_output=True, text=True, timeout=15)
-        listing = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=10)
+        # Comparing wrapper commands requires the untruncated process listing.
+        listing = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ppid=,command="],
+                                 capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError) as exc:
         raise NotWoken("refused_uncertain", "could not list the chat's processes: " + str(exc)) from exc
     if held.returncode == 0 and held.stdout.strip():
@@ -297,7 +322,8 @@ def ownership(ident):
         raise NotWoken("refused_uncertain", "lsof gave no clear answer (exit " + str(held.returncode) + ")")
     if listing.returncode or not listing.stdout.strip():
         raise NotWoken("refused_uncertain", "the process list could not be read")
-    parents, naming = {}, []
+    target = uuid.UUID(ident)
+    processes, naming = {}, []
     for line in listing.stdout.split("\n"):
         fields = line.split(None, 2)
         if not fields:
@@ -305,31 +331,27 @@ def ownership(ident):
         if len(fields) != 3 or not all(field.isdecimal() for field in fields[:2]):
             raise NotWoken("refused_uncertain", "the process list contains an unreadable row")
         pid, parent, command = fields
-        if int(pid) in parents:
+        if int(pid) in processes:
             raise NotWoken("refused_uncertain", "the process list contains a repeated process id")
-        parents[int(pid)] = int(parent)
-        if ident in command:
+        processes[int(pid)] = (int(parent), command)
+        if any(uuid.UUID(match[0]) == target for match in COMMAND_UUID.finditer(command)):
             naming.append(pid)
 
     # Trace the sender using the same listing that supplied the command lines.
     sender = os.getpid()
-    own, pid = set(), sender
-    while pid > 1 and pid in parents and len(own) < 30:
-        if pid in own:
+    ancestry, pid = set(), sender
+    while pid > 1 and pid in processes and len(ancestry) < 30:
+        if pid in ancestry:
             raise NotWoken("refused_uncertain", "the sender's process ancestry contains a cycle")
-        own.add(pid)
-        pid = parents[pid]
+        ancestry.add(pid)
+        pid = processes[pid][0]
     owners = []
     for pid in dict.fromkeys(holders + naming):
         if not pid.isdigit():
             raise NotWoken("refused_uncertain", "unreadable process id " + repr(pid))
         candidate = int(pid)
-        if pid not in holders and candidate in own:
-            if candidate == sender:
-                continue
-            info = process(candidate)
-            if info and info[0] == parents[candidate] and info[1] in {"/bin/sh", "/bin/bash", "/bin/zsh"}:
-                continue
+        if pid not in holders and (candidate == sender or is_sender_shell(candidate, ancestry, processes)):
+            continue
         owned = app_owned(candidate, app["path"])
         if owned is None:
             raise NotWoken("refused_uncertain", "could not trace process " + pid + " to its parent")
@@ -430,11 +452,21 @@ def receipt(db, message_id, read_at):
                     "saved unread; not woken: no reply expected"}
         return None
     detail = json.loads(row["detail"]) if row["detail"] else {}
-    wake = {"id": row["id"], "chat": row["chat"], "state": row["state"], "queued_at": row["created"],
+    state = row["state"]
+    wake = {"id": row["id"], "chat": row["chat"], "state": state, "queued_at": row["created"],
             "coalesced": bool(row["coalesced"]), "detail": detail,
-            "receipt": "read" if read_at else RECEIPTS.get(row["state"], "saved unread")}
-    if row["coalesced"]:
-        wake["note"] = ("An earlier wake for this chat had not yet collected its mailbox, so no new wake was "
-                        "sent; that wake collects every unread message.")
-    wake["proof"] = "A queued wake is not delivery or a read. The receiving chat marks it read by acknowledging or replying."
+            "receipt": "read" if read_at else RECEIPTS.get(state, "saved unread")}
+    if wake["coalesced"]:
+        note = ["AgentPeers associated this message with an earlier wake and made no separate wake attempt."]
+        if read_at:
+            note.append("The recipient has acknowledged this message.")
+        else:
+            if state in COALESCED_NOTES:
+                note.append(COALESCED_NOTES[state])
+            if detail.get("link_attempted") is False:
+                note.append("The app link was never attempted.")
+            if state in ("uncertain", "failed", "link_failed"):
+                note.append("AgentPeers will never retry it automatically.")
+        wake["note"] = " ".join(note)
+    wake["proof"] = "A queued wake is not delivery or a read. The receiving chat marks the peer message read by acknowledging or replying."
     return wake

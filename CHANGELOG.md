@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.5 — more reliable wake and clearer receipts
+
+- Recognize verified forked sender shells during wake ownership checks, while continuing to refuse actual rollout holders and competing owners. Normalize Codex session IDs for mailbox and wake lookup.
+- Distinguish local storage from evidence that an exact-ID recipient is local. Explain unsaved named sends and offer a verified exact ID when available. Clarify the mailbox and opt-in wake route when desktop delivery is unavailable.
+- Add compact batch acknowledgments for explicitly consumed messages, retaining individual read records. Existing single-message acknowledgments remain available.
+
 ## 0.11.4 — optional retired destinations and wake ownership
 
 - Allow operators to configure a private roster of retired local names and session IDs. AgentPeers refuses retired destinations and shows the configured replacement without forwarding the message. Installations without a roster keep their current routing.

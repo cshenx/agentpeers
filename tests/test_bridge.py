@@ -80,6 +80,89 @@ class BridgeJourney(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.bridge.send(C, A, "changed payload", SCOPE, ident=ident)
 
+    def test_batch_acknowledgment_requires_each_explicit_authorized_id(self):
+        with patch.object(native, "claude_sessions", return_value=[{"id": A}]), \
+             patch.object(native, "send_claude", return_value={"transport": "fixture"}):
+            first, second, omitted = [self.bridge.send(C, A, body, SCOPE)["id"]
+                                      for body in ("first", "second", "omitted")]
+        with patch.object(native, "send_codex", return_value={"transport": "fixture"}):
+            foreign = self.bridge.send(A, C, "other mailbox", SCOPE)["id"]
+        self.assertEqual({row["id"] for row in self.bridge.inbox(A, unread=True)}, {first, second, omitted})
+
+        for ids in ([first, foreign], [first, str(uuid.uuid4())], [first, first], [], [first, 5], [first] * 101):
+            with self.subTest(ids=ids), self.assertRaises(ValueError):
+                dispatch("acknowledge_many", {"ids": ids}, A)
+        self.assertIsNone(self.bridge.get(first)["read_at"])
+        self.assertIsNone(self.bridge.get(foreign)["read_at"])
+
+        receipts = dispatch("acknowledge_many", {"ids": [second, first]}, A)
+        self.assertEqual([receipt["id"] for receipt in receipts], [second, first])
+        for receipt in receipts:
+            self.assertEqual(set(receipt), {"id", "read_at", "read_by"})
+            status = self.bridge.get(receipt["id"])
+            self.assertEqual((status["delivery"], status["transport_status"]), ("read", "submitted"))
+            self.assertEqual(receipt["read_at"], status["read_at"])
+            self.assertEqual(receipt["read_by"], A)
+        self.assertEqual(dispatch("acknowledge_many", {"ids": [second, first]}, A), receipts)
+        self.assertEqual([row["id"] for row in self.bridge.inbox(A, unread=True)], [omitted])
+
+    def test_codex_uuid_spellings_share_one_mailbox_without_rewriting_rows(self):
+        uid = uuid.UUID("a1b2c3d4-1234-4567-8901-123456789abc")
+        canonical = "codex:" + str(uid)
+        alias = "codex:" + str(uid).upper()
+        legacy_sender = "codex:" + C[6:].replace("-", "")
+        wrong_runtime = "claude:" + str(uid)
+        legacy_ids = []
+        with self.bridge.db:
+            for spelling in (alias, "codex:" + uid.hex, "codex:" + uid.urn, "codex:{" + str(uid) + "}"):
+                ident = str(uuid.uuid4())
+                legacy_ids.append(ident)
+                self.bridge.db.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,NULL,NULL)",
+                                       (ident, legacy_sender, spelling, "legacy", SCOPE, None, 1, "submitted"))
+                self.bridge.db.execute("INSERT INTO message_routes(message_id,requested_to) VALUES (?,?)",
+                                       (ident, spelling))
+
+        with patch.object(native, "send_codex", return_value={"transport": "fixture"}) as submit:
+            current = self.bridge.send(A, alias, "new row", SCOPE)
+            unrelated = self.bridge.send(A, C, "other mailbox", SCOPE)
+            expected = {*legacy_ids, current["id"]}
+            for actor in (canonical, alias, "codex:" + uid.urn):
+                with self.subTest(actor=actor):
+                    rows = dispatch("inbox", {"unread": True, "sender": actor}, actor=canonical)
+                    self.assertEqual({row["id"] for row in rows}, expected)
+                    self.assertEqual({row["id"] for row in self.bridge.inbox(actor, unread=True)}, expected)
+            for actor in (C, wrong_runtime):
+                self.assertTrue(expected.isdisjoint(row["id"] for row in self.bridge.inbox(actor)))
+                with self.assertRaises(ValueError):
+                    self.bridge.reply(legacy_ids[0], actor, "not addressed")
+            with self.assertRaises(ValueError):
+                self.bridge.ack_many([legacy_ids[0], unrelated["id"]], alias)
+            self.assertIsNone(self.bridge.get(legacy_ids[0])["read_at"])
+
+            receipts = self.bridge.ack_many([legacy_ids[0], current["id"]], alias)
+            self.assertEqual(self.bridge.ack_many([legacy_ids[0], current["id"]], canonical), receipts)
+            original = self.bridge.get(legacy_ids[0])
+            self.assertEqual((original["recipient"], original["requested_to"], original["read_by"]),
+                             (alias, alias, alias))
+            self.assertEqual(self.bridge.get(current["id"])["replacement"], {})
+            reply = self.bridge.reply(legacy_ids[1], canonical, "read and replied")
+            self.assertEqual((reply["requested_to"], reply["recipient"], reply["scope"]), (legacy_sender, C, SCOPE))
+            self.assertEqual(self.bridge.get(legacy_ids[1])["read_by"], canonical)
+            self.assertEqual(submit.call_count, 3)
+
+    def test_legacy_codex_sender_can_reuse_receipt_without_routing_again(self):
+        alias = "codex:" + uuid.UUID(C[6:]).hex
+        with patch.object(native, "claude_sessions", return_value=[{"id": A}]), \
+             patch.object(native, "send_claude", return_value={"transport": "fixture"}) as submit:
+            original = self.bridge.send(alias, A, "body", SCOPE)
+            reused = self.bridge.send(C, A, "body", SCOPE, ident=original["id"])
+            self.assertEqual(reused["sender"], alias)
+            self.assertTrue(reused["reused_id"])
+            self.assertFalse(reused["submission_attempted"])
+            with self.assertRaisesRegex(ValueError, "different content"):
+                self.bridge.send("claude:" + C[6:], A, "body", SCOPE, ident=original["id"])
+            submit.assert_called_once()
+
     def test_absent_recipient_is_unavailable_and_unread(self):
         with patch.object(native, "claude_sessions", return_value=[]):
             message = self.bridge.send(C, A, "hello", SCOPE)

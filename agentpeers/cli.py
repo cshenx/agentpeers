@@ -101,9 +101,9 @@ def main():
     question_source.add_argument("--message-file")
     sub.add_parser("inbox", help="inspect this local session mailbox").add_argument(
         "--unread", action="store_true", help="only messages not yet acknowledged")
-    for command, help_text in [("ack", "acknowledge consuming a local message"),
-                               ("status", "inspect an existing local message")]:
-        sub.add_parser(command, help=help_text).add_argument("id")
+    sub.add_parser("ack", help="acknowledge consuming one or more local messages").add_argument(
+        "ids", nargs="+", metavar="id")
+    sub.add_parser("status", help="inspect an existing local message").add_argument("id")
     sub.add_parser("mcp", help="run the local Claude Code and Codex MCP server")
     sub.add_parser("personal", help="configure or serve the separate Grokbot and Dot connection; see personal --help")
     args = parser.parse_args()
@@ -215,7 +215,7 @@ def main():
             elif args.command == "inbox":
                 output = bridge.inbox(actor, unread=args.unread)
             elif args.command == "ack":
-                output = bridge.ack(args.id, actor)
+                output = bridge.ack(args.ids[0], actor) if len(args.ids) == 1 else bridge.ack_many(args.ids, actor)
             elif args.command == "ask-dispatcher":
                 output = bridge.ask_dispatcher(args.assignment_id, actor, args.message)
             elif args.command == "decision-status":

@@ -44,7 +44,7 @@ class NamedJourney(unittest.TestCase):
         self.env.start()
         self.codex = [session(C, 'builder')]
         self.claude = [session(A, 'reviewer')]
-        self.patches = [patch.object(native, 'codex_sessions', side_effect=lambda: self.codex),
+        self.patches = [patch.object(native, 'codex_sessions', side_effect=lambda *, exact_id=None: self.codex),
                         patch.object(native, 'claude_sessions', side_effect=lambda: self.claude),
                         patch.object(native, 'send_codex', return_value={'transport':'fixture'}),
                         patch.object(native, 'send_claude', return_value={'transport':'fixture'})]
@@ -65,18 +65,27 @@ class NamedJourney(unittest.TestCase):
             yield socket.return_value
             socket.return_value.sendall.assert_not_called()
 
-    def test_unverified_unique_name_offers_exact_id_for_new_send(self):
+    def test_unverified_unique_name_offers_exact_id_with_working_mailbox_fallback(self):
         self.codex[:] = [session(C, 'builder', 'desktop-or-stored')]
         with self.desktop_connect_error(ConnectionRefusedError('fixture')):
             row = dispatch('send_message', {'to': 'builder', 'message': 'check', 'scope': SCOPE}, actor=A)
         self.assertEqual(row['transport_status'], 'unavailable')
         self.assertIsNone(row['recipient'])
         self.assertFalse(row['mailbox_available'])
+        self.assertFalse(row['local_recipient_verified'])
         self.assertFalse(row['detail']['queued'])
         self.assertIn('No recipient mailbox assigned; nothing was saved for delivery', row['destination_note'])
         self.assertIn('For a new send, you may explicitly choose the full session ID ' + C, row['destination_note'])
         self.assertEqual(self.bridge.inbox(C), [])
         self.mocks[2].assert_not_called()
+
+        self.mocks[2].side_effect = native.Unavailable('fixture', code='desktop_connection_unavailable')
+        exact = dispatch('send_message', {'to': C, 'message': 'check', 'scope': SCOPE}, actor=A)
+        self.assertEqual(exact['transport_status'], 'unavailable')
+        self.assertTrue(exact['mailbox_available'])
+        self.assertTrue(exact['local_recipient_verified'])
+        self.assertIn("recipient's mailbox", exact['delivery_note'])
+        self.assertEqual(self.bridge.inbox(C, unread=True)[0]['id'], exact['id'])
 
     def test_unverified_duplicate_name_offers_no_unique_id(self):
         self.codex[:] = [session(C, 'builder', 'desktop-or-stored'), session(C2, 'builder')]
@@ -84,6 +93,7 @@ class NamedJourney(unittest.TestCase):
             row = self.bridge.send(A, 'builder', 'check', SCOPE)
         self.assertFalse(row['mailbox_available'])
         self.assertIn('nothing was saved for delivery', row['destination_note'])
+        self.assertIn('independently verify', row['destination_note'])
         self.assertNotIn('full session ID', row['destination_note'])
         self.assertNotIn('exact_candidate_id', row['detail']['route_failure'])
         self.mocks[2].assert_not_called()
@@ -92,11 +102,13 @@ class NamedJourney(unittest.TestCase):
         from agentpeers import codex_wake
         codex_wake.turn_on(self.bridge.db, C)
         inspected = {'version': '26.1117.31558', 'path': '/fixture/ChatGPT.app'}
-        for error, app, code in ((ConnectionRefusedError('fixture'), None, 'desktop_connection_unavailable'),
-                                 (FileNotFoundError('fixture'), inspected, 'desktop_ipc_unsupported')):
+        for error, app, code, sender in (
+                (ConnectionRefusedError('fixture'), None, 'desktop_connection_unavailable', C),
+                (FileNotFoundError('fixture'), inspected, 'desktop_ipc_unsupported', 'codex:' + uuid.UUID(C[6:]).hex)):
             with self.subTest(code=code):
                 self.codex[:] = [session(C, 'builder')]
-                request = self.bridge.send(C, 'reviewer', 'check', SCOPE, decision_id='fixture decision')
+                request = self.bridge.send(sender, 'reviewer', 'check', SCOPE, decision_id='fixture decision')
+                self.assertEqual(request['sender_name'], 'builder')
                 self.codex[:] = [session(C, 'builder', 'desktop-or-stored')]
                 with self.desktop_connect_error(error, app) as socket, \
                      patch.object(codex_wake, 'run_wake', return_value=('queued', {})) as wake:
@@ -114,6 +126,7 @@ class NamedJourney(unittest.TestCase):
                 self.assertEqual(reply['delivery'], 'unavailable')
                 self.assertEqual(reply['transport_status'], 'unavailable')
                 self.assertTrue(reply['mailbox_available'])
+                self.assertTrue(reply['local_recipient_verified'])
                 self.assertEqual(reply['detail']['route_failure']['code'], code)
                 self.assertEqual(reply['wake']['state'], 'queued')
                 self.assertEqual(reply['receipt'], 'saved unread; wake queued')
@@ -128,10 +141,11 @@ class NamedJourney(unittest.TestCase):
                 status = dispatch('message_status', {'id': reply['id']}, actor=C2)
                 self.assertEqual(status['body'], 'done')
                 self.assertIsNone(status['read_at'])
-                self.assertEqual(self.bridge.inbox(C, unread=True)[0]['id'], reply['id'])
-                read = self.bridge.ack(reply['id'], C)
+                self.assertEqual(self.bridge.inbox(sender, unread=True)[0]['id'], reply['id'])
+                read = self.bridge.ack(reply['id'], sender)
                 self.assertEqual(read['delivery'], 'read')
                 self.assertEqual(read['transport_status'], 'unavailable')
+                self.assertEqual(read['replacement'], {})
                 self.assertIn('Read from the mailbox', read['delivery_note'])
         self.mocks[2].assert_not_called()
 
@@ -226,6 +240,8 @@ class NamedJourney(unittest.TestCase):
         self.assertIsNone(row['recipient'])
         self.assertIn(A, row['detail']['reason'])
         self.assertIn(C2, row['detail']['reason'])
+        self.assertIn('independently verify', row['destination_note'])
+        self.assertNotIn('exact_candidate_id', row['detail']['route_failure'])
         self.mocks[2].assert_not_called()
         self.mocks[3].assert_not_called()
 
@@ -268,6 +284,9 @@ class NamedJourney(unittest.TestCase):
         row = self.bridge.send(C, 'reviewer', 'check', SCOPE)
         self.assertEqual(row['status'], 'unavailable')
         self.assertIn('discovery', row['detail']['reason'])
+        self.assertIn('independently verify', row['destination_note'])
+        self.assertNotIn(A, row['destination_note'])
+        self.assertNotIn('exact_candidate_id', row['detail']['route_failure'])
         self.mocks[3].assert_not_called()
 
     def test_stored_codex_duplicate_without_owner_does_not_shadow_live_claude(self):
@@ -306,7 +325,61 @@ class NamedJourney(unittest.TestCase):
             old = other.get(legacy)
             self.assertIsNone(old['recipient_name'])
             self.assertEqual(old['requested_to'], A)
-            self.assertEqual(other.ack(legacy,A)['read_by'], A)
+            receipts = other.ack_many([legacy, row['id']], A)
+            self.assertEqual([receipt['read_by'] for receipt in receipts], [A, A])
+            self.assertEqual(other.ack(legacy, A)['read_at'], receipts[0]['read_at'])
+            self.assertEqual(other.get(row['id'])['read_at'], receipts[1]['read_at'])
+
+    def test_batch_resolves_same_named_replacement_once_and_preserves_first_reader(self):
+        ids = [self.bridge.send(A, 'builder', f'message {i}', SCOPE)['id'] for i in range(100)]
+        self.codex[:] = [session(C2, 'builder')]
+        codex, claude = self.mocks[:2]
+        codex.reset_mock()
+        claude.reset_mock()
+
+        receipts = dispatch('acknowledge_many', {'ids': ids}, actor=C2)
+        codex.assert_called_once_with()
+        claude.assert_called_once_with()
+        self.assertEqual([receipt['id'] for receipt in receipts], ids)
+        self.assertTrue(all(receipt['read_by'] == C2 and receipt['read_at'] is not None for receipt in receipts))
+
+        self.assertEqual(self.bridge.ack_many(ids, C), receipts)
+        codex.assert_called_once_with()
+        claude.assert_called_once_with()
+        self.assertEqual(self.bridge.get(ids[0])['replacement']['reader']['current_session'], C2)
+
+    def test_batch_rechecks_named_replacement_and_refuses_without_writing(self):
+        seen, pending = [self.bridge.send(C, 'reviewer', body, SCOPE)['id'] for body in ('seen', 'pending')]
+        self.claude[:] = [session(A2, 'reviewer')]
+        exact = self.bridge.send(C, A2, 'exact recipient', SCOPE)['id']
+        self.bridge.ack_many([seen], A2)
+
+        self.codex.append(session(C2, 'reviewer'))
+        with self.assertRaises(native.Unavailable) as ambiguous:
+            self.bridge.ack_many([exact, pending], A2)
+        self.assertEqual(ambiguous.exception.diagnostics['code'], 'name_ambiguous')
+        self.assertIsNone(self.bridge.get(exact)['read_at'])
+        self.assertIsNone(self.bridge.get(pending)['read_at'])
+
+        self.mocks[0].side_effect = native.Unavailable('fixture discovery failed')
+        with self.assertRaises(native.Unavailable) as incomplete:
+            self.bridge.ack_many([exact, pending], A2)
+        self.assertEqual(incomplete.exception.diagnostics['code'], 'name_discovery_incomplete')
+        self.assertIsNone(self.bridge.get(exact)['read_at'])
+        self.assertIsNone(self.bridge.get(pending)['read_at'])
+        self.assertEqual(self.bridge.ack_many([exact], A2)[0]['read_by'], A2)
+
+    def test_batch_named_replacement_does_not_authorize_other_routes(self):
+        named = self.bridge.send(C, 'reviewer', 'named recipient', SCOPE)['id']
+        exact = self.bridge.send(C, A, 'exact recipient', SCOPE)['id']
+        other_name = self.bridge.send(A, 'builder', 'different name', SCOPE)['id']
+        self.claude[:] = [session(A2, 'reviewer')]
+
+        for foreign in (exact, other_name):
+            with self.subTest(foreign=foreign), self.assertRaises(ValueError):
+                self.bridge.ack_many([named, foreign], A2)
+            self.assertIsNone(self.bridge.get(named)['read_at'])
+            self.assertIsNone(self.bridge.get(foreign)['read_at'])
 
     def test_uncertain_named_send_is_not_replayed_to_replacement(self):
         ident = str(uuid.uuid4())
@@ -325,6 +398,8 @@ class NamedJourney(unittest.TestCase):
         row = self.bridge.send(C, A, 'explicit old ID', SCOPE)
         self.assertEqual(row['status'], 'unavailable')
         self.assertEqual(row['recipient'], A)
+        self.assertTrue(row['mailbox_available'])
+        self.assertFalse(row['local_recipient_verified'])
         self.assertEqual(row['detail']['last_known_name'], 'reviewer')
         self.assertEqual(row['detail']['current_name_holder'], A2)
         self.assertFalse(row['detail']['automatically_forwarded'])

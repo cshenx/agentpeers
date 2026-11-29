@@ -12,6 +12,16 @@ def is_session_id(address):
         return False
 
 
+def codex_session_key(address):
+    """Compare Codex UUIDs by value, preserving other runtimes and names."""
+    if isinstance(address, str) and address.startswith("codex:"):
+        try:
+            return "codex:" + str(uuid.UUID(address.removeprefix("codex:")))
+        except ValueError:
+            pass
+    return address
+
+
 def validate_destination(address):
     if not isinstance(address, str) or not address.strip() or len(address) > 2000:
         raise ValueError("destination must be an exact session ID or native name (1–2000 characters)")
@@ -29,7 +39,8 @@ def inventory():
             rows.extend(discover())
         except Exception as exc:
             raise native.Unavailable("Cannot resolve names while " + runtime +
-                                     " discovery is unavailable; use an exact session ID. " + str(exc)) from exc
+                                     " discovery is unavailable; use an independently verified exact session ID. " + str(exc),
+                                     code="name_discovery_incomplete", runtime=runtime) from exc
     return rows
 
 
@@ -42,7 +53,8 @@ def name_for(actor, rows=None):
     try:
         if rows is None:
             rows = native.claude_sessions() if actor.startswith("claude:") else native.codex_sessions()
-        return next((native_name(r) for r in rows if r["id"] == actor), None)
+        key = codex_session_key(actor)
+        return next((native_name(r) for r in rows if codex_session_key(r["id"]) == key), None)
     except Exception:
         return None
 
@@ -80,7 +92,8 @@ def resolve_name(name, rows=None):
     if not reachable or unknown:
         # A timed-out duplicate can still be live. Never select another holder
         # or turn a missing response into a claim that the session is offline.
-        exact_candidate = next(iter(candidates)) if unknown and len(candidates) == 1 else None
+        # Complete inventory can establish identity even without a live owner.
+        exact_candidate = next(iter(candidates)) if len(candidates) == 1 else None
         raise native.Unavailable("No unique receive route was verified for name " + repr(name) +
                                  "; no message submitted or queued. " +
                                  ("One or more matching receivers could not be checked; their session state is unknown. " if unknown else "") +
@@ -93,5 +106,6 @@ def resolve_name(name, rows=None):
         choices = "; ".join(r["id"] + " (" + str(r.get("cwd") or "unknown directory") + ")"
                             for r in reachable)
         raise native.Unavailable("Ambiguous session name " + repr(name) + ": " + choices +
-                                 ". Use an exact ID or give the sessions distinct names; nothing submitted.")
+                                 ". Use an exact ID or give the sessions distinct names; nothing submitted.",
+                                 code="name_ambiguous", verified_candidates=[r["id"] for r in reachable])
     return reachable[0], rows

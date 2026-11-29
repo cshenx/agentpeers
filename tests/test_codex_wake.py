@@ -112,7 +112,9 @@ class OptIn(Base):
         self.assertEqual(fake.calls, [])
         self.assertIsNone(message["wake"])
         self.assertNotIn("receipt", message)
-        self.assertTrue(message["delivery_note"].startswith("Saved in the recipient's mailbox"))
+        self.assertTrue(message["mailbox_available"])
+        self.assertFalse(message["local_recipient_verified"])
+        self.assertTrue(message["delivery_note"].startswith("Saved locally under the exact session ID"))
         self.assertEqual(codex_wake.status(self.bridge.db, C)["chats"][0]["wake"], "off")
 
     def test_on_records_who_and_when(self):
@@ -271,12 +273,16 @@ class WakeOnSend(Base):
         message = self.send(fake)
         self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
         self.assertEqual(message["status"], "unavailable")
+        self.assertTrue(message["local_recipient_verified"])
         self.assertIsNone(message["read_at"])
         self.assertEqual(message["receipt"], "saved unread; wake queued")
         self.assertEqual(message["wake"]["state"], "queued")
         self.assertEqual(message["wake"]["detail"]["queued_message"], QUEUE_ID)
         self.assertFalse(message["wake"]["coalesced"])
         self.assertTrue(message["delivery_note"].startswith("Saved unread; wake queued. Not delivered"))
+        self.assertIn("recipient's AgentPeers mailbox", message["delivery_note"])
+        self.assertIn("uses codex queue for a fixed signal", message["delivery_note"])
+        self.assertIn("ChatGPT app's wake link", message["delivery_note"])
         self.assertIn("wake signal asks the chat", message["destination_note"])
         for field in ("receipt", "delivery"):
             self.assertNotIn("delivered", message[field])
@@ -289,6 +295,8 @@ class WakeOnSend(Base):
         message = self.send(fake, expects="none")
         self.assertEqual(fake.calls, [])
         self.assertEqual(message["receipt"], "saved unread; not woken: no reply expected")
+        self.assertIn("Saved locally under the exact session ID", message["delivery_note"])
+        self.assertFalse(message["local_recipient_verified"])
         self.assertNotIn("delivered", message["receipt"])
         self.assertIsNone(message["read_at"])
         self.assertEqual(self.bridge.get(message["id"])["receipt"], message["receipt"])
@@ -299,6 +307,40 @@ class WakeOnSend(Base):
         message = self.send(fake, expects="reply")
         self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
         self.assertEqual(message["receipt"], "saved unread; wake queued")
+
+    def test_alternate_uuid_spelling_uses_the_opted_in_codex_mailbox(self):
+        from agentpeers.mcp import dispatch
+
+        identifier = uuid.UUID(IDENT)
+        for spelling in (IDENT.upper(), identifier.hex, identifier.urn):
+            with self.subTest(spelling=spelling):
+                args = {"to": "codex:" + spelling, "message": "fixture", "scope": "test only",
+                        "expects": "reply", "id": str(uuid.uuid4())}
+                fake = Fake()
+                with patch.object(codex_wake.subprocess, "run", side_effect=fake):
+                    message = dispatch("send_message", args, actor=A)
+                    repeated = dispatch("send_message", args, actor=A)
+                    canonical_retry = dispatch("send_message", {**args, "to": C}, actor=A)
+                    self.assertTrue(canonical_retry["reused_id"])
+                    self.assertFalse(canonical_retry["submission_attempted"])
+                    self.assertEqual(canonical_retry["requested_to"], args["to"])
+                self.assertEqual(message["requested_to"], args["to"])
+                self.assertTrue(message["mailbox_available"])
+                self.assertIsNotNone(message["wake"])
+                self.assertEqual(message["wake"]["state"], "queued")
+                self.assertEqual(message["recipient"], C)
+                self.assertTrue(repeated["reused_id"])
+                self.assertFalse(repeated["submission_attempted"])
+                self.assertEqual(repeated["wake"], message["wake"])
+                self.assertIn("Do not resend", repeated["delivery_note"])
+                self.assertEqual(repeated["reuse_note"],
+                                 "Existing receipt returned. No message was resent and no new wake was queued.")
+                self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+                inbox = dispatch("inbox", {"unread": True}, actor=args["to"])
+                self.assertEqual([row["id"] for row in inbox], [message["id"]])
+                self.assertIsNone(codex_wake.outstanding(self.bridge.db, C, time.time()))
+                read = dispatch("acknowledge", {"id": message["id"]}, actor=C)
+                self.assertEqual(read["read_by"], C)
 
     def test_no_reply_then_reply_wakes_and_collects_both(self):
         fake = Fake()
@@ -363,9 +405,18 @@ class WakeOnSend(Base):
         self.assertEqual(second["wake"]["id"], first["wake"]["id"])
         self.assertTrue(second["wake"]["coalesced"] and third["wake"]["coalesced"])
         self.assertEqual(second["receipt"], "saved unread; wake queued")
-        self.assertIn("earlier wake", second["wake"]["note"])
+        self.assertIn("The signal was queued and the app link was requested.", second["wake"]["note"])
+        self.assertIn("asks the chat to check its inbox", second["wake"]["note"])
+        self.assertIn("shares an earlier wake", second["delivery_note"])
         # The woken chat reads its inbox: later messages may arrive after that read, so they get a new wake.
         self.assertEqual([m["body"] for m in self.bridge.inbox(C, unread=True)], ["three", "two", "one"])
+        self.assertEqual(self.bridge.get(second["id"])["receipt"], "saved unread; wake queued")
+        read = self.bridge.ack(second["id"], C)
+        self.assertEqual((read["receipt"], read["wake"]["receipt"]), ("read", "read"))
+        self.assertTrue(read["wake"]["coalesced"])
+        self.assertEqual(read["wake"]["id"], first["wake"]["id"])
+        self.assertIn("The recipient has acknowledged this message.", read["wake"]["note"])
+        self.assertNotIn("check its inbox", read["wake"]["note"])
         fourth = self.send(fake, "four")
         self.assertEqual(len(fake.calls), 4)
         self.assertNotEqual(fourth["wake"]["id"], first["wake"]["id"])
@@ -393,6 +444,7 @@ class WakeOnSend(Base):
         self.assertEqual(message["wake"]["state"], "failed")
         self.assertEqual(message["receipt"], "saved unread; wake failed, not retried")
         self.assertTrue(message["delivery_note"].startswith("Saved unread; wake failed, not retried. Not delivered."))
+        self.assertIn("recipient's AgentPeers mailbox", message["delivery_note"])
         # Only a later, different message makes a new attempt; the failed one is not repeated.
         self.send(Fake(queue=1))
         self.assertEqual(len(fake.calls), 1)
@@ -400,14 +452,51 @@ class WakeOnSend(Base):
     def test_uncertain_queue_never_opens_or_retries_and_still_coalesces(self):
         for fake in (Fake(queue_error=subprocess.TimeoutExpired("codex", 20)), Fake(queue_out="something else\n")):
             with self.subTest(fake=fake):
-                codex_wake.turn_on(self.bridge.db, C, None)
-                self.bridge.db.execute("DELETE FROM wake_signals")
-                self.bridge.db.commit()
                 message = self.send(fake)
+                following = self.send(fake)
+                wake = following["wake"]
+                self.assertTrue(wake["coalesced"])
+                self.assertEqual(wake["id"], message["wake"]["id"])
+                self.assertEqual(wake["state"], "uncertain")
+                self.assertFalse(wake["detail"]["link_attempted"])
+                self.assertEqual(following["receipt"], "saved unread; wake uncertain, not retried")
+                self.assertIn("The earlier wake outcome is uncertain.", wake["note"])
+                self.assertIn("The app link was never attempted.", wake["note"])
+                self.assertIn("AgentPeers will never retry it automatically.", wake["note"])
+                self.assertNotIn("check its inbox", wake["note"])
+                self.assertEqual(self.bridge.get(following["id"])["wake"], wake)
                 self.assertEqual(fake.calls, [self.queue_argv()])
-                self.assertEqual(message["receipt"], "saved unread; wake uncertain, not retried")
-                self.send(fake)
-                self.assertEqual(len(fake.calls), 1)
+                self.bridge.inbox(C, unread=True)
+
+    def test_coalesced_pending_receipt_reflects_later_queue_or_link_failure(self):
+        for fake, state, receipt, note, calls in (
+            (Fake(queue=1), "failed", "wake failed, not retried", "The earlier wake failed.", [self.queue_argv()]),
+            (Fake(opened=1), "link_failed", "wake queued but the app link failed, not retried",
+             "The app link request failed.", [self.queue_argv(), self.open_argv()]),
+        ):
+            with self.subTest(state=state):
+                pending = []
+
+                def run(argv, **kwargs):
+                    if argv == self.queue_argv():
+                        with Bridge() as bridge:
+                            pending.append(bridge.send(A, C, "joins pending wake", "test only", expects="ack"))
+                    return fake(argv, **kwargs)
+
+                first = self.send(run)
+                self.assertEqual(len(pending), 1)
+                following = pending[0]
+                self.assertEqual(following["receipt"], "saved unread; wake not yet confirmed")
+                self.assertTrue(following["wake"]["coalesced"])
+                with patch.object(codex_wake.subprocess, "run", side_effect=fake):
+                    updated = self.bridge.get(following["id"])
+                    self.assertEqual(updated["wake"]["id"], first["wake"]["id"])
+                    self.assertEqual(updated["wake"]["state"], state)
+                    self.assertEqual(updated["receipt"], "saved unread; " + receipt)
+                    self.assertIn(note, updated["wake"]["note"])
+                    self.assertIn("AgentPeers will never retry it automatically.", updated["wake"]["note"])
+                    self.assertNotIn("check its inbox", updated["wake"]["note"])
+                    self.assertEqual(fake.calls, calls)
 
     def test_missing_cli_and_failed_link_are_recorded(self):
         message = self.send(Fake(queue_error=FileNotFoundError("codex")))
@@ -487,7 +576,7 @@ class Ownership(Base):
                 raise self.lsof
             code, out, err = self.lsof or ((0, "\n".join(self.holders) + "\n", "") if self.holders else (1, "", ""))
             return subprocess.CompletedProcess(argv, code, out, err)
-        if argv == ["/bin/ps", "-axo", "pid=,ppid=,command="]:
+        if argv == ["/bin/ps", "-axww", "-o", "pid=,ppid=,command="]:
             return subprocess.CompletedProcess(argv, 0, "\n".join(self.listing) + "\n", "")
         if argv[:3] == ["/bin/ps", "-o", "ppid=,comm="]:
             row = self.table.get(int(argv[-1]))
@@ -518,16 +607,23 @@ class Ownership(Base):
         self.listing.append("400 401 codex resume " + IDENT)  # Named but not yet holding the file.
         self.refused("refused_owner", "process 400")
 
-    def sender_shell(self, parent=101):
-        command = "agentpeers send --to " + C + " --scope fixture --message fixture"
+    def sender_shell(self, parent=101, recipient=C):
+        command = "agentpeers send --to " + recipient + " --scope fixture --message fixture"
         self.listing.extend([f"100 {parent} " + command, "101 1 /bin/zsh -c " + command])
         self.table[101] = (1, "/bin/zsh")
         # The listing sees the parent link, but a separate lookup of PID 100 fails.
         self.holders = []
         return command
 
-    def test_sender_shell_from_the_same_listing_can_queue_a_wake(self):
-        self.sender_shell()
+    def sender_with_forked_shell(self, recipient=C):
+        self.sender_shell(recipient=recipient)
+        wrapper = self.listing[-1].split(None, 2)[2]
+        self.listing[-1] = "101 90 " + wrapper
+        self.listing.extend(["90 1 /fixture/claude", "102 101 " + wrapper])
+        self.table.update({101: (90, "/bin/zsh"), 102: (101, "/bin/zsh")})
+        return wrapper
+
+    def send_with_process_checks(self, recipient=C):
         codex_wake.turn_on(self.bridge.db, C, None)
         fake = Fake()
 
@@ -536,9 +632,96 @@ class Ownership(Base):
                 return self.run_fake(argv, **kwargs)
             return fake(argv, **kwargs)
 
-        message = self.send(run)
+        return self.send(run, to=recipient), fake.calls
+
+    def test_sender_shell_from_the_same_listing_can_queue_a_wake(self):
+        self.sender_shell()
+        message, calls = self.send_with_process_checks()
         self.assertEqual(message["wake"]["state"], "queued", message["wake"])
-        self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+        self.assertEqual(calls, [self.queue_argv(), self.open_argv()])
+
+    def test_forked_sender_shell_with_inherited_command_can_queue_a_wake(self):
+        self.sender_with_forked_shell()
+        self.holders = ["300"]
+        message, calls = self.send_with_process_checks()
+        self.assertEqual(message["wake"]["state"], "queued", message["wake"])
+        self.assertEqual(message["wake"]["detail"]["owner"]["rollout_held_by_app"], [300])
+        self.assertEqual(calls, [self.queue_argv(), self.open_argv()])
+
+    def test_forked_sender_shell_with_alternate_spelling_can_queue_a_wake(self):
+        recipient = "codex:urn:uuid:" + IDENT.upper()
+        wrapper = self.sender_with_forked_shell(recipient=recipient)
+        message, calls = self.send_with_process_checks(recipient=recipient)
+        self.assertEqual(message["wake"]["state"], "queued", message["wake"])
+        self.assertEqual(calls, [self.queue_argv(), self.open_argv()])
+        self.listing[-1] = "102 101 " + wrapper.replace(recipient, C)
+        self.refused("refused_owner", "process 102 (/bin/zsh)")
+
+    def test_forked_sender_shell_that_holds_the_rollout_is_refused(self):
+        self.sender_with_forked_shell()
+        self.holders = ["102"]
+        self.refused("refused_owner", "process 102 (/bin/zsh)")
+
+    def test_another_shell_under_the_wrapper_with_a_different_command_is_refused(self):
+        self.sender_with_forked_shell()
+        self.listing[-1] = "102 101 /bin/zsh -c codex resume " + IDENT
+        self.refused("refused_owner", "process 102 (/bin/zsh)")
+
+    def test_identical_shell_command_in_another_claude_branch_is_refused(self):
+        wrapper = self.sender_with_forked_shell()
+        self.listing[-1] = "102 90 " + wrapper
+        self.table[102] = (90, "/bin/zsh")
+        self.refused("refused_owner", "process 102 (/bin/zsh)")
+
+    def test_competing_codex_process_under_sender_wrapper_is_refused(self):
+        self.sender_with_forked_shell()
+        self.listing[-1] = "102 101 /opt/homebrew/bin/codex resume " + uuid.UUID(IDENT).hex.upper()
+        self.table[102] = (101, "/opt/homebrew/bin/codex")
+        self.refused("refused_owner", "process 102 (/opt/homebrew/bin/codex)")
+
+    def test_competing_codex_uuid_spellings_are_refused_before_queue(self):
+        self.sender_with_forked_shell()
+        ident = uuid.UUID(IDENT)
+        self.listing.append("")
+        for argument in (IDENT, IDENT.upper(), ident.hex, ident.hex.upper(), ident.urn,
+                         '"urn:uuid:' + IDENT.upper() + '"', "URN:UUID:" + IDENT.upper(),
+                         "urn:uuid:" + ident.hex):
+            with self.subTest(argument=argument):
+                self.listing[-1] = "400 401 /opt/homebrew/bin/codex resume " + argument
+                message, calls = self.send_with_process_checks()
+                self.bridge.inbox(C, unread=True)
+                self.assertEqual(message["wake"]["state"], "refused_owner", message["wake"])
+                self.assertIn("process 400", message["wake"]["detail"]["reason"])
+                self.assertEqual(calls, [])
+
+    def test_unrelated_uuid_and_embedded_partial_matches_are_ignored(self):
+        self.sender_with_forked_shell()
+        ident = uuid.UUID(IDENT)
+        other = uuid.UUID(int=ident.int ^ 1)
+        self.listing.extend([
+            "400 401 /opt/homebrew/bin/codex resume " + other.urn.upper(),
+            "401 402 /bin/zsh prefix" + IDENT + "suffix 0" + ident.hex + " " + ident.hex + "0",
+        ])
+        message, calls = self.send_with_process_checks()
+        self.assertEqual(message["wake"]["state"], "queued", message["wake"])
+        self.assertEqual(calls, [self.queue_argv(), self.open_argv()])
+        self.holders = ["400"]
+        self.refused("refused_owner", "process 400")
+
+    def test_forked_shell_requires_verified_executable_and_parent_links(self):
+        self.sender_with_forked_shell()
+        for pid, info in (
+            (102, (90, "/bin/zsh")),
+            (102, (101, "/opt/homebrew/bin/codex")),
+            (101, (1, "/bin/zsh")),
+        ):
+            with self.subTest(pid=pid, info=info), patch.dict(self.table, {pid: info}):
+                self.refused("refused_owner", f"process {pid}")
+
+    def test_forked_shell_that_cannot_be_verified_is_uncertain(self):
+        self.sender_with_forked_shell()
+        del self.table[102]
+        self.refused("refused_uncertain", "could not trace process 102")
 
     def test_sender_shell_that_holds_the_rollout_is_refused(self):
         self.sender_shell()
@@ -567,7 +750,7 @@ class Ownership(Base):
 
     def test_untraceable_process_naming_the_chat_is_uncertain(self):
         self.sender_shell()
-        self.listing.append("999 1 codex resume " + IDENT)
+        self.listing.append("999 1 codex resume " + uuid.UUID(IDENT).hex)
         self.refused("refused_uncertain", "could not trace process 999")
 
     def test_ambiguous_process_list_refuses(self):
@@ -683,18 +866,29 @@ class Concurrency(Base):
                 thread.start()
             for thread in others:
                 thread.join(20)
-            # While the first wake is still being queued, others are not told it is queued.
-            for n in range(1, 8):
-                self.assertEqual(results[n]["receipt"], "saved unread; wake not yet confirmed")
-                self.assertNotIn("wake queued", results[n]["delivery_note"])
-            release.set()
-            first.join(20)
+            try:
+                # While the first wake is still being queued, others are not told it is queued.
+                for n in range(1, 8):
+                    self.assertEqual(results[n]["receipt"], "saved unread; wake not yet confirmed")
+                    self.assertNotIn("wake queued", results[n]["delivery_note"])
+                    wake = results[n]["wake"]
+                    self.assertTrue(wake["coalesced"])
+                    self.assertEqual(wake["state"], "queueing")
+                    self.assertIn("The earlier wake outcome is still pending.", wake["note"])
+                    self.assertNotIn("collects every unread message", wake["note"])
+                self.assertEqual(calls, [self.queue_argv()])
+            finally:
+                release.set()
+                first.join(20)
         self.assertEqual(errors, [])
         self.assertEqual([c[0] if c[0] == "/usr/bin/open" else c[1] for c in calls], ["queue", "/usr/bin/open"])
         wakes = {results[n]["wake"]["id"] for n in results}
         self.assertEqual(len(wakes), 1)
         for n in range(8):
-            self.assertEqual(self.bridge.get(results[n]["id"])["receipt"], "saved unread; wake queued")
+            updated = self.bridge.get(results[n]["id"])
+            self.assertEqual(updated["receipt"], "saved unread; wake queued")
+            if n:
+                self.assertIn("asks the chat to check its inbox", updated["wake"]["note"])
 
     def test_no_message_joins_a_wake_whose_chat_already_read_past_it(self):
         reads, errors, stop = [], [], threading.Event()

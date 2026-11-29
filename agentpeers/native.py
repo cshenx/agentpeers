@@ -266,7 +266,16 @@ def stored_codex_sessions(budget):
     return rows
 
 
-def codex_sessions():
+def _codex_session_row(row, *, live=False, desktop_note=None):
+    stored_status = desktop_note or "AgentPeers reachability unverified; native Codex messaging may be available"
+    return {"id": "codex:" + row["id"], "runtime": "codex",
+            "surface": "shared-server" if live else "desktop-or-stored",
+            "name": row.get("name") or row.get("preview") or row["id"], "name_address": row.get("name"),
+            "cwd": row.get("cwd"), "status": "live shared server" if live else stored_status}
+
+
+def codex_sessions(*, exact_id=None):
+    """List the complete inventory, or look for evidence of one exact ID."""
     for attempt, budget in enumerate(DISCOVERY_BUDGETS, 1):
         try:
             rows = stored_codex_sessions(budget)
@@ -280,6 +289,13 @@ def codex_sessions():
                                   "Use an exact previously verified session ID for authorized contact.",
                                   code="codex_discovery_timeout", stage="discovery", attempts=2,
                                   session_state="unknown", submission_attempted=False) from exc
+    if exact_id is not None:
+        for row in rows:
+            if "codex:" + row["id"] == exact_id:
+                # Stored discovery already proves local identity. The shared
+                # server is only needed for other IDs or a complete inventory.
+                return [_codex_session_row(row)]
+
     # A fresh terminal can be loaded and named before its first saved turn.
     # Include public metadata for loaded IDs absent from the saved-chat listing,
     # otherwise a duplicate live name could be mistaken for a unique address.
@@ -300,13 +316,9 @@ def codex_sessions():
                 rows[ident] = client.call("thread/read", {"threadId": ident, "includeTurns": False})["thread"]
         finally:
             client.__exit__()
-    rows = list(rows.values())
-    stored = desktop_unreachable_note() or "AgentPeers reachability unverified; native Codex messaging may be available"
-    return [{"id": "codex:" + row["id"], "runtime": "codex",
-             "surface": "shared-server" if row["id"] in live else "desktop-or-stored",
-             "name": row.get("name") or row.get("preview") or row["id"], "name_address": row.get("name"),
-             "cwd": row.get("cwd"), "status": "live shared server" if row["id"] in live else stored}
-            for row in rows]
+    desktop_note = desktop_unreachable_note() if exact_id is None else None
+    return [_codex_session_row(row, live=row["id"] in live, desktop_note=desktop_note)
+            for row in rows.values() if exact_id is None or "codex:" + row["id"] == exact_id]
 
 
 # Codex desktop builds inspected and found to ship no desktop IPC router: the

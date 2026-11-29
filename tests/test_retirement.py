@@ -91,11 +91,12 @@ class RetirementTests(unittest.TestCase):
 
     def test_named_replies_recheck_retirement_before_live_or_fallback_assignment(self):
         alias = "Synthetic builder"
+        alternate = OLD.replace("-", "")
         builder = {"id": OLD, "runtime": "codex", "name_address": alias, "surface": "shared-server"}
         reviewer = {"id": SENDER, "runtime": "claude", "name_address": "Synthetic reviewer"}
         with patch.object(native, "codex_sessions", return_value=[builder]), \
              patch.object(native, "claude_sessions", return_value=[reviewer]):
-            request = self.bridge.send(OLD, reviewer["name_address"], "request", SCOPE)
+            request = self.bridge.send(alternate, reviewer["name_address"], "request", SCOPE)
             self.assertEqual(request["sender_name"], alias)
             self.return_route.reset_mock()
             builder["surface"] = "desktop-or-stored"
@@ -105,7 +106,7 @@ class RetirementTests(unittest.TestCase):
                     self.set_routes()
 
                     def connect():
-                        self.set_routes((OLD, CURRENT))
+                        self.set_routes((alternate, CURRENT))
                         if outage:
                             raise native.Unavailable("fixture outage", code="desktop_connection_unavailable") \
                                 from ConnectionRefusedError("fixture socket")
@@ -125,11 +126,15 @@ class RetirementTests(unittest.TestCase):
     def test_active_address_and_existing_receipt_keep_existing_behavior(self):
         old_receipt = self.bridge.send(SENDER, OLD, "fixture", SCOPE)
         self.set_routes((OLD, CURRENT))
+        alternate = OLD.replace("-", "")
         reused = self.bridge.send(SENDER, OLD, "fixture", SCOPE, ident=old_receipt["id"])
         current_receipt = self.bridge.send(SENDER, CURRENT, "fixture", SCOPE)
         self.assertTrue(reused["reused_id"])
         self.assertFalse(reused["submission_attempted"])
         self.assertEqual(current_receipt["status"], "submitted")
+        self.assertEqual([row["id"] for row in self.bridge.inbox(alternate)], [old_receipt["id"]])
+        self.assertEqual([row["id"] for row in self.bridge.inbox(CURRENT)], [current_receipt["id"]])
+        self.assertEqual(self.bridge.ack(old_receipt["id"], alternate)["read_by"], alternate)
         self.assertEqual(self.transport.call_count, 2)
 
     def test_bad_registry_is_refused_without_transport(self):
@@ -213,6 +218,27 @@ class RetirementTests(unittest.TestCase):
                 self.assertEqual(self.bridge.inbox(CLAUDE), [])
                 wake.assert_not_called()
         self.claude.assert_not_called()
+        self.transport.assert_not_called()
+
+    def test_retirement_during_failed_owner_probe_withholds_exact_id_suggestion(self):
+        alias = "Synthetic builder"
+        rows = [{"id": OLD, "runtime": "codex", "name_address": alias}]
+        for retired in (OLD, alias):
+            with self.subTest(retired=retired), patch("agentpeers.core.inventory", return_value=rows), \
+                 patch.object(native, "Desktop") as desktop, \
+                 patch.object(native, "desktop_wake_enabled", return_value=False), \
+                 patch("agentpeers.core.codex_wake.after_unavailable") as wake:
+                self.set_routes()
+
+                def owner(chat_id):
+                    self.set_routes((retired, CURRENT))
+                    raise native.Unavailable("missing owner", code="desktop_owner_missing")
+
+                desktop.return_value.__enter__.return_value.owner.side_effect = owner
+                receipt = self.bridge.send(SENDER, alias, "fixture", SCOPE)
+                self.assert_unassigned(receipt, alias)
+                self.assertNotIn("full session ID", receipt["destination_note"])
+                wake.assert_not_called()
         self.transport.assert_not_called()
 
     def test_shared_lookup_rechecks_both_addresses_and_preserves_mailbox_ack(self):
