@@ -49,6 +49,7 @@ DISCLOSURE = ("Wake is off unless turned on for a chat. When it is on for a Code
 # Past this age a lost wake no longer blocks a new one.
 COALESCE_SECONDS = 3600
 OUTSTANDING = ("queueing", "queued", "uncertain")
+PRE_QUEUE_TERMINAL = ("failed", "refused_owner", "refused_uncertain", "refused_retired", "refused_retirement_unverified")
 QUEUED = re.compile(r"Queued message ([0-9a-fA-F-]{36})")
 # ps flattens argv. Match complete UUIDs even next to quotes, option separators,
 # or the colon of a URN, while excluding fragments of longer identifiers.
@@ -422,6 +423,16 @@ def ownership(ident):
     return {"app": app["path"], "rollout_held_by_app": [int(p) for p in holders], "app_processes": owners}
 
 
+def _stopped_before_queue(row):
+    if row["state"] not in PRE_QUEUE_TERMINAL or not row["detail"]:
+        return False
+    try:
+        detail = json.loads(row["detail"])
+    except (TypeError, ValueError):
+        return False
+    return isinstance(detail, dict) and detail.get("queue_attempted") is False
+
+
 def _pending_wake_ineligibility(db, chat, wake, now):
     """Check the work already attached to a reservation in the caller's transaction."""
     if not enabled(db, chat):
@@ -435,11 +446,9 @@ def _pending_wake_ineligibility(db, chat, wake, now):
         return "the wake reservation expired"
     newer = db.execute("SELECT state,detail FROM wake_signals WHERE chat=? AND (created,rowid)>(?,?)",
                        (chat, current["created"], current["rowid"]))
-    for row in newer:
-        # A finished attempt can supersede this one only if it may have queued.
-        # Missing evidence stays conservative, including uncertain outcomes.
-        if row["state"] in OUTSTANDING or json.loads(row["detail"] or "{}").get("queue_attempted") is not False:
-            return "a newer wake reservation superseded it"
+    # A later reservation supersedes this one unless it definitely stopped before queueing.
+    if any(not _stopped_before_queue(row) for row in newer):
+        return "a newer wake reservation superseded it"
     if db.execute("SELECT 1 FROM codex_inbox_reads WHERE chat=? AND read_at>=?",
                   (chat, current["created"])).fetchone():
         return "the recipient collected its inbox before queueing"
