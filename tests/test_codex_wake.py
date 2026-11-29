@@ -24,6 +24,7 @@ import uuid
 import zipfile
 
 from agentpeers import codex_wake, native
+from agentpeers.codex_wake import _launch_queue as launch_queue
 from agentpeers.core import Bridge, AUTHORITY
 from agentpeers.desktop_wake import enabled as desktop_wake_enabled, policy
 
@@ -682,6 +683,66 @@ class WakeOnSend(Base):
                 self.assertEqual(self.bridge.get(following["id"])["wake"], wake)
                 self.assertEqual(fake.calls, [self.queue_argv()])
                 self.bridge.inbox(C, unread=True)
+
+    def test_timeout_before_launcher_claim_allows_new_wake(self):
+        self.check_launcher_timeout(claimed=False)
+
+    def test_timeout_after_launcher_claim_shares_uncertain_wake(self):
+        self.check_launcher_timeout(claimed=True)
+
+    def check_launcher_timeout(self, *, claimed):
+        root = self.bridge.root
+        binary = root / "codex"
+        effects = root / "queue-effects"
+        script = "#!/bin/sh\nprintf 'queue\\n' >> queue-effects\n"
+        success = f"printf 'Queued message {QUEUE_ID}\\n'\n"
+        binary.write_text(script + ("exec /bin/sleep 30\n" if claimed else success))
+        binary.chmod(0o700)
+        fake = Fake()
+        timeout_claims = []
+
+        def command(argv, **kwargs):
+            if argv[0] != sys.executable:
+                return fake(argv, **kwargs)
+            if timeout_claims:
+                return run_process(argv, cwd=root, **kwargs)
+            kwargs["timeout"] = 3 if claimed else 0.5
+            try:
+                with closing(sqlite3.connect(root / "messages.sqlite3")) as blocker:
+                    if not claimed:
+                        # Block the real launcher's write until the subprocess timeout reaps it.
+                        blocker.execute("BEGIN IMMEDIATE")
+                    return run_process(argv, cwd=root, **kwargs)
+            except subprocess.TimeoutExpired:
+                (started,), = self.bridge.db.execute("SELECT started FROM wake_queue_launches")
+                timeout_claims.append(started)
+                raise
+
+        with patch.object(codex_wake, "_launch_queue", launch_queue), \
+             patch.object(codex_wake, "queue_binary", return_value=str(binary)):
+            first = self.send(command)
+            wake = first["wake"]
+            self.assertEqual(timeout_claims, [int(claimed)], wake)
+            self.assertEqual(wake["state"], "uncertain" if claimed else "failed")
+            self.assertIs(wake["detail"]["queue_attempted"], claimed)
+            self.assertIs(wake["detail"]["link_attempted"], False)
+            self.assertEqual(effects.exists(), claimed)
+            self.assertEqual(fake.calls, [])
+
+            binary.write_text(script + success)
+            retry = self.send(command, ident=first["id"])
+            self.assertTrue(retry["reused_id"])
+            self.assertEqual(retry["wake"], wake)
+            following = self.send(command, "later message")
+
+        following_wake = following["wake"]
+        self.assertEqual(following_wake["id"] == wake["id"], claimed)
+        self.assertEqual(following_wake["state"], "uncertain" if claimed else "queued")
+        self.assertEqual(following_wake["coalesced"], claimed)
+        self.assertEqual(effects.read_text().splitlines(), ["queue"])
+        self.assertEqual(fake.calls, [] if claimed else [self.open_argv()])
+        inbox = self.bridge.inbox(C, unread=True)
+        self.assertEqual({row["id"] for row in inbox}, {first["id"], following["id"]})
 
     def test_coalesced_pending_receipt_reflects_later_queue_or_link_failure(self):
         for fake, state, receipt, note, calls in (

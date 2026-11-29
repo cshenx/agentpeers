@@ -603,8 +603,16 @@ class _QueueLaunchError(OSError):
 
 def _launch_queue(db, root, wake, command, env):
     launcher = Path(__file__).with_name("_wake_queue.py").resolve()
-    result = subprocess.run([sys.executable, "-I", "-B", str(launcher), str(root / "messages.sqlite3"), wake],
-                            input=json.dumps(command), capture_output=True, text=True, timeout=20, env=env)
+    try:
+        result = subprocess.run([sys.executable, "-I", "-B", str(launcher), str(root / "messages.sqlite3"), wake],
+                                input=json.dumps(command), capture_output=True, text=True, timeout=20, env=env)
+    except subprocess.TimeoutExpired as exc:
+        # subprocess.run reaps the child before raising. It cannot exec without a committed claim.
+        launch = db.execute("SELECT started FROM wake_queue_launches WHERE wake_id=?", (wake,)).fetchone()
+        if launch is not None and launch["started"] == 0:
+            raise _QueueLaunchError(
+                f"Codex queue launcher timed out after {exc.timeout} seconds before claiming the wake") from exc
+        raise
     if result.returncode:
         launch = db.execute("SELECT started,error FROM wake_queue_launches WHERE wake_id=?", (wake,)).fetchone()
         if launch is not None and launch["error"]:
