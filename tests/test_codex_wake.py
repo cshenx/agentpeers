@@ -1022,53 +1022,79 @@ class WakeOnSend(Base):
 
 
 class LaunchOverlap(Base):
-    def test_acknowledgment_during_visibility_scan_leaves_follower_eligible(self):
-        for ack_at, expected in (("visibility-scan", "queued"), ("delivery", "initial_skipped")):
+    def test_acknowledgment_invalidates_live_queue_overlap_until_the_final_skip(self):
+        for ack_at in ("visibility-scan", "delivery", "waiting", "unrelated", "after-skip"):
+            expected = "initial_skipped" if ack_at in ("unrelated", "after-skip") else "queued"
             with self.subTest(ack_at=ack_at), tempfile.TemporaryDirectory() as directory, \
                  patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
                  ThreadPoolExecutor(max_workers=2) as workers:
                 root = Path(directory)
                 older_id, newer_id = str(uuid.uuid4()), str(uuid.uuid4())
                 release_queue = root / f"{older_id}.release-queue-child"
+                release_open = root / f"{older_id}.release-opening"
                 release_scan = root / f"{newer_id}.release-visibility-scan"
                 release_delivery = root / f"{newer_id}.releasedelivery"
+                effects_file = root / "queue-effects.jsonl"
                 codex_wake.turn_on(bridge.db, C)
                 older = workers.submit(self.fixture_send, root, older_id, C, outcome="link failure",
-                                       gates="real-queue,queue-child")
+                                       gates="real-queue,queue-child,opening")
                 try:
                     self.wait_for_fixture_gate(root, older_id, "queue-child", older)
                     inbox = self.fixture_mcp(root, C, "inbox", unread=True)
                     self.assertEqual([row["id"] for row in inbox], [older_id])
                     self.assertIsNone(bridge.get(older_id)["read_at"])
 
-                    newer = workers.submit(self.fixture_send, root, newer_id, C,
-                                           gates="real-queue,visibility-scan,delivery")
+                    gates = "real-queue,visibility-scan,delivery,waiting"
+                    if ack_at == "waiting" and sys.platform == "darwin":
+                        self.create_fixture_rollout(root)
+                        gates += ",scan-host"
+                    newer = workers.submit(self.fixture_send, root, newer_id, C, gates=gates)
                     self.wait_for_fixture_gate(root, newer_id, "visibility-scan", newer)
                     saved = bridge.get(newer_id)
                     self.assertEqual(saved["recipient"], C)
                     self.assertIsNone(saved["wake"])
-                    if ack_at == "delivery":
-                        release_scan.touch()
-                        self.wait_for_fixture_gate(root, newer_id, "delivery", newer)
-                    ack = self.fixture_mcp(root, C, "acknowledge", id=older_id)
-                    self.assertEqual(ack["receipt"], "read")
+                    if ack_at == "visibility-scan":
+                        self.assertEqual(self.fixture_mcp(root, C, "acknowledge", id=older_id)["receipt"], "read")
                     release_scan.touch()
                     self.wait_for_fixture_gate(root, newer_id, "delivery", newer)
                     scan = (root / f"{newer_id}.visibility-scan-output").read_text()
                     self.assertIn(f" queue --thread {IDENT} --message {PINNED}", scan)
+                    self.assertIsNone(bridge.get(newer_id)["wake"])
+
+                    if ack_at in ("delivery", "unrelated"):
+                        ack_id = older_id
+                        if ack_at == "unrelated":
+                            held = self.fixture_mcp(root, A, "send_message", to=C, message="held",
+                                                    scope="test only", expects="none")
+                            self.assertEqual(held["wake"]["state"], "no_reply_expected")
+                            ack_id = held["id"]
+                        self.assertEqual(self.fixture_mcp(root, C, "acknowledge", id=ack_id)["receipt"], "read")
+                        self.assertTrue((root / f"{older_id}.queue-child").exists())
 
                     release_queue.touch()
+                    self.wait_for_fixture_gate(root, older_id, "opening", older)
+                    if ack_at == "waiting":
+                        release_delivery.touch()
+                        self.wait_for_fixture_gate(root, newer_id, "waiting", newer)
+                        self.assertEqual(bridge.get(newer_id)["wake"]["state"], "queueing")
+                        self.assertFalse((root / f"{older_id}.queue-child").exists())
+                        self.assertEqual(self.fixture_mcp(root, C, "acknowledge", id=older_id)["receipt"], "read")
+                        self.assertEqual(bridge.get(older_id)["wake"]["state"], "queueing")
+                    release_open.touch()
                     first = older.result(timeout=10)["wake"]
                     self.assertEqual(first["state"], "link_failed")
                     release_delivery.touch()
                     result = newer.result(timeout=10)
+                    if ack_at in ("unrelated", "after-skip"):
+                        self.assertIsNone(bridge.get(older_id)["read_at"])
+                        self.assertEqual(self.fixture_mcp(root, C, "acknowledge", id=older_id)["receipt"], "read")
                 finally:
-                    for gate in (release_queue, release_scan, release_delivery):
+                    for gate in (release_queue, release_open, release_scan, release_delivery):
                         gate.touch()
 
                 wake = result["wake"]
                 self.assertEqual(wake["state"], expected, wake)
-                self.assertLess(first["detail"]["finished_at"], wake["queued_at"])
+                self.assertLess(first["detail"]["finished_at"], wake["detail"]["owner_checked_at"])
                 self.assertIsNone(result["read_at"])
                 effects = [[older_id, "queue"], [older_id, "open"]]
                 if expected == "queued":
@@ -1078,10 +1104,39 @@ class LaunchOverlap(Base):
                 retry = self.fixture_send(root, newer_id, C, gates="real-queue")
                 self.assertTrue(retry["reused_id"])
                 self.assertEqual(retry["wake"], wake)
-                self.assertEqual([json.loads(line) for line in (root / "queue-effects.jsonl").read_text().splitlines()],
-                                 effects)
+                self.assertEqual([json.loads(line) for line in effects_file.read_text().splitlines()], effects)
                 inbox = self.fixture_mcp(root, C, "inbox", unread=True)
                 self.assertEqual([row["id"] for row in inbox], [newer_id])
+
+    def test_acknowledgment_preserves_a_lock_observed_before_reservation(self):
+        root = self.bridge.root
+        older_id, newer_id = str(uuid.uuid4()), str(uuid.uuid4())
+        release_claim = root / f"{older_id}.release-postclaim"
+        release_delivery = root / f"{newer_id}.releasedelivery"
+        codex_wake.turn_on(self.bridge.db, C)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            older = workers.submit(self.fixture_send, root, older_id, C, gates="real-queue,postclaim")
+            try:
+                self.wait_for_fixture_gate(root, older_id, "postclaim", older)
+                self.assertEqual(self.fixture_mcp(root, C, "acknowledge", id=older_id)["receipt"], "read")
+                newer = workers.submit(self.fixture_send, root, newer_id, C, gates="real-queue,delivery")
+                self.wait_for_fixture_gate(root, newer_id, "delivery", newer)
+                self.assertIsNone(self.bridge.get(newer_id)["wake"])
+                self.assertFalse((root / "queue-effects.jsonl").exists())
+                release_claim.touch()
+                first = older.result(timeout=10)["wake"]
+                release_delivery.touch()
+                second = newer.result(timeout=10)["wake"]
+            finally:
+                release_claim.touch()
+                release_delivery.touch()
+
+        self.assertEqual(first["state"], "queued")
+        self.assertLess(first["detail"]["finished_at"], second["queued_at"])
+        self.assertEqual(second["state"], "initial_skipped", second)
+        self.assertEqual(second["detail"]["reason"], codex_wake.EARLIER_CHECKED)
+        effects = (root / "queue-effects.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line) for line in effects], [[older_id, "queue"], [older_id, "open"]])
 
     def test_late_assignment_gets_a_wake_after_collection_exit_or_open_transaction(self):
         cases = (("collected", "queue-child,opening", "delivery"),
@@ -1509,6 +1564,77 @@ mcp.serve(actor=sys.argv[2])
                 self.assertEqual([json.loads(line) for line in effects_file.read_text().splitlines()], expected)
                 for ident in (older_id, newer_id):
                     self.assertIsNone(bridge.get(ident)["read_at"])
+
+    def test_launcher_claim_orders_with_acknowledgment(self):
+        cases = (("preclaim", "only", False), ("preclaim", "only", True),
+                 ("preclaim", "shared", False), ("preclaim", "unrelated", False),
+                 ("postclaim", "only", False))
+        for gate, mail, legacy in cases:
+            with self.subTest(gate=gate, mail=mail, legacy=legacy), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 ThreadPoolExecutor(max_workers=1) as worker:
+                root = Path(directory)
+                message_id = str(uuid.uuid4())
+                release = root / f"{message_id}.release-{gate}"
+                effects_file = root / "queue-effects.jsonl"
+                codex_wake.turn_on(bridge.db, C)
+                pending = worker.submit(self.fixture_send, root, message_id, C, gates=f"real-queue,{gate}")
+                ack_id = message_id
+                other = None
+                try:
+                    self.wait_for_fixture_gate(root, message_id, gate, pending)
+                    reservation = bridge.get(message_id)["wake"]
+                    self.assertEqual(reservation["state"], "queueing")
+                    checked_at, started = bridge.db.execute(
+                        "SELECT checked_at,started FROM wake_queue_checks JOIN wake_queue_launches USING(wake_id) "
+                        "WHERE wake_id=?", (reservation["id"],)).fetchone()
+                    self.assertIsNotNone(checked_at)
+                    self.assertEqual(started, int(gate == "postclaim"))
+                    if mail == "shared":
+                        other = self.fixture_send(root, str(uuid.uuid4()), C, gates="real-queue")
+                        self.assertEqual(other["wake"]["id"], reservation["id"])
+                        self.assertTrue(other["wake"]["coalesced"])
+                    if mail == "unrelated":
+                        held = self.fixture_mcp(root, A, "send_message", to=C, message="held",
+                                                scope="test only", expects="none")
+                        self.assertEqual(held["wake"]["state"], "no_reply_expected")
+                        ack_id = held["id"]
+                    status = self.fixture_mcp(root, C, "message_status", id=ack_id, legacy=legacy)
+                    self.assertEqual(status["id"], ack_id)
+                    self.assertIsNone(status["read_at"])
+                    ack = self.fixture_mcp(root, C, "acknowledge", id=ack_id, legacy=legacy)
+                    self.assertEqual(ack["receipt"], "read")
+                    self.assertEqual(bridge.get(ack_id)["read_at"], ack["read_at"])
+                    self.assertIsNone(bridge.db.execute("SELECT 1 FROM codex_inbox_reads").fetchone())
+                    self.assertFalse(effects_file.exists())
+                finally:
+                    release.touch()
+                sent = pending.result(timeout=10)
+
+                wake = sent["wake"]
+                self.assertEqual(wake["id"], reservation["id"])
+                if gate == "preclaim" and mail == "only":
+                    self.assertEqual(wake["state"], "initial_skipped", wake)
+                    self.assertEqual(wake["detail"]["reason"], "no unread messages remained for this wake")
+                    self.assertFalse(wake["detail"]["queue_attempted"])
+                    self.assertFalse(wake["detail"]["link_attempted"])
+                    self.assertFalse(effects_file.exists())
+                else:
+                    self.assertEqual(wake["state"], "queued", wake)
+                    self.assertEqual([json.loads(line) for line in effects_file.read_text().splitlines()],
+                                     [[message_id, "queue"], [message_id, "open"]])
+                self.assertEqual(sent["read_at"], ack["read_at"] if ack_id == message_id else None)
+                if other is not None:
+                    remaining = bridge.get(other["id"])
+                    self.assertEqual(remaining["wake"]["state"], "queued")
+                    self.assertIsNone(remaining["read_at"])
+                recheck = bridge.db.execute("SELECT checked_at FROM wake_queue_checks WHERE wake_id=?",
+                                            (wake["id"],)).fetchone()[0]
+                if mail == "unrelated" or gate == "postclaim":
+                    self.assertEqual(recheck, checked_at)
+                retry = self.fixture_send(root, message_id, C, gates="real-queue")
+                self.assertTrue(retry["reused_id"])
+                self.assertEqual(retry["wake"], wake)
 
     @unittest.skipUnless(sys.platform == "darwin", "uses macOS process inspection")
     def test_launcher_refresh_rechecks_a_new_terminal_owner(self):

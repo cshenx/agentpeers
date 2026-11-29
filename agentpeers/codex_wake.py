@@ -24,7 +24,7 @@ import time
 import uuid
 
 from . import native
-from ._wake_queue import WAKE_DISABLED, RECHECK_ELIGIBILITY, pre_exec_lock
+from ._wake_queue import WAKE_DISABLED, RECHECK_ELIGIBILITY, acknowledged_count, pre_exec_lock
 from .addressing import codex_session_key
 from .config import setting, connection, connection_env
 from .retirement import retired_routes, route_key
@@ -125,12 +125,16 @@ def setup(db):
         message_id TEXT PRIMARY KEY, wake_id TEXT NOT NULL, coalesced INTEGER NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS wake_mailbox_visibility (
         message_id TEXT PRIMARY KEY, visible_at REAL NOT NULL, running_queues TEXT NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS wake_mailbox_pre_exec (
+        message_id TEXT PRIMARY KEY, launches TEXT NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS wake_held (message_id TEXT PRIMARY KEY)""")
     db.execute("""CREATE TABLE IF NOT EXISTS inbox_reads (chat TEXT PRIMARY KEY, read_at REAL NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS codex_inbox_reads (chat TEXT PRIMARY KEY, read_at REAL NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS inbox_collections (message_id TEXT PRIMARY KEY) WITHOUT ROWID""")
     db.execute("""CREATE TABLE IF NOT EXISTS wake_joins (message_id TEXT PRIMARY KEY, joined_at REAL NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS wake_queue_checks (wake_id TEXT PRIMARY KEY, checked_at REAL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS wake_queue_ack_checks (
+        wake_id TEXT PRIMARY KEY, acknowledged INTEGER NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS wake_queue_launches (
         wake_id TEXT PRIMARY KEY, sender_pid INTEGER NOT NULL, started INTEGER NOT NULL DEFAULT 0, error TEXT)""")
     db.execute("""CREATE TABLE IF NOT EXISTS wake_queue_processes (
@@ -227,39 +231,34 @@ def enabled(db, chat):
 def mailbox_visibility(db, chat, expects, reply_to, root):
     """Observe earlier queue processes after the mailbox assignment has committed."""
     visible_at = time.time()
-    acknowledged_mail = ("SELECT 1 FROM message_wakes w JOIN messages m ON m.id=w.message_id "
-                         "WHERE w.wake_id=q.wake_id AND m.read_at>=q.checked_at")
     try:
         if (expects == "none" and not reply_to) or not enabled(db, chat):
-            return visible_at, []
+            return visible_at, [], []
         launches = db.execute(
-            f"SELECT s.id,s.rowid,p.pid,l.sender_pid,EXISTS ({acknowledged_mail}) "
+            "SELECT s.id,s.rowid,p.pid,l.sender_pid "
             "FROM wake_signals s JOIN wake_queue_processes p ON p.wake_id=s.id "
-            "JOIN wake_queue_launches l ON l.wake_id=s.id JOIN wake_queue_checks q ON q.wake_id=s.id "
+            "JOIN wake_queue_launches l ON l.wake_id=s.id "
             "WHERE s.chat=? AND s.state='queueing' AND s.created>=? AND l.error IS NULL",
             (chat, visible_at - COALESCE_SECONDS)).fetchall()
     except sqlite3.Error:
         # This optimization must not interrupt delivery of the committed message.
-        return visible_at, []
+        return visible_at, [], []
 
-    running, unverified = [], {}
-    for wake, rowid, pid, sender, already_acknowledged in launches:
+    before_exec, unverified = [], {}
+    for wake, rowid, pid, sender in launches:
         with pre_exec_lock(root / "messages.sqlite3", rowid) as acquired:
             if acquired is False:
-                running.append(wake)
+                before_exec.append(wake)
                 continue
-        # An acknowledgment of this wake's mail is evidence the recipient
-        # may already have acted on the signal, even if the CLI is still alive.
-        if not already_acknowledged:
-            unverified[pid] = (wake, sender)
+        unverified[pid] = (wake, sender)
     if not unverified:
-        return visible_at, running
+        return visible_at, [], before_exec
     try:
         result = subprocess.run(["/bin/ps", "-ww", "-p", ",".join(map(str, unverified)),
                                  "-o", "pid=,ppid=,state=,command="],
                                 capture_output=True, text=True, errors="replace", timeout=0.25)
     except (OSError, subprocess.SubprocessError):
-        return visible_at, running
+        return visible_at, [], before_exec
     queue_args = " queue --thread " + chat.split(":", 1)[1] + " --message " + WAKE_TEXT
     live = []
     for line in result.stdout.splitlines():
@@ -270,18 +269,7 @@ def mailbox_visibility(db, chat, expects, reply_to, root):
         launch = unverified.get(int(pid))
         if launch is not None and int(parent) == launch[1] and not state.startswith("Z") and command.endswith(queue_args):
             live.append(launch[0])
-    if live:
-        # An acknowledgment can commit during the process check. Read it again
-        # using the saved queue check, which remains after launch cleanup.
-        placeholders = ",".join("?" for _ in live)
-        try:
-            rows = db.execute("SELECT q.wake_id FROM wake_queue_checks q "
-                              f"WHERE q.wake_id IN ({placeholders}) AND NOT EXISTS ({acknowledged_mail})",
-                              live).fetchall()
-            running.extend(row[0] for row in rows)
-        except sqlite3.Error:
-            pass  # Keep the independently observed pre-exec locks.
-    return visible_at, running
+    return visible_at, live, before_exec
 
 
 def status(db, chat=None):
@@ -361,10 +349,11 @@ EXACT_ROUTE = "codex_session_key(m.recipient)=? AND codex_session_key(mr.request
 
 def _uncollected_messages(db, wake):
     # Messages stored before route metadata used the mailbox address directly.
-    return db.execute("SELECT coalesce(mr.requested_to,m.recipient),v.visible_at,v.running_queues,j.joined_at "
+    return db.execute("SELECT coalesce(mr.requested_to,m.recipient),v.visible_at,v.running_queues,p.launches,j.joined_at "
                       "FROM message_wakes w JOIN messages m ON m.id=w.message_id "
                       "LEFT JOIN message_routes mr ON mr.message_id=m.id "
                       "LEFT JOIN wake_mailbox_visibility v ON v.message_id=m.id "
+                      "LEFT JOIN wake_mailbox_pre_exec p ON p.message_id=m.id "
                       "LEFT JOIN wake_joins j ON j.message_id=m.id "
                       "WHERE w.wake_id=? AND " + UNCOLLECTED, (wake,))
 
@@ -630,6 +619,7 @@ def _sender_running(pid):
 def _cancel_unclaimed_wake(db, wake, now):
     # The caller holds the write lock that a launcher would need to claim the wake.
     db.execute("DELETE FROM wake_queue_launches WHERE wake_id=?", (wake,))
+    db.execute("DELETE FROM wake_queue_ack_checks WHERE wake_id=?", (wake,))
     db.execute("DELETE FROM wake_queue_processes WHERE wake_id=?", (wake,))
     db.execute("DELETE FROM wake_queue_overlaps WHERE wake_id=?", (wake,))
     detail = {"queue_attempted": False, "link_attempted": False, "finished_at": now,
@@ -722,8 +712,8 @@ def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), can_wait, ov
     # A native attempt can delay reservation, and a later join can add mail
     # that a queue never had a chance to cover. Check all eligible messages.
     eligible = [(visible_at if visible_at is not None else (joined_at or current["created"]),
-                 set(json.loads(running)) if running is not None else set())
-                for requested_to, visible_at, running, joined_at in uncollected
+                 set(json.loads(running or "[]")), set(json.loads(pre_exec or "[]")))
+                for requested_to, visible_at, running, pre_exec, joined_at in uncollected
                 if route_key(requested_to) not in retired]
     if eligible:
         # A definite rejection leaves this wake eligible. A queue without launch
@@ -741,10 +731,19 @@ def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), can_wait, ov
                 # A legacy launcher has only the overlap from the ownership scan.
                 return earlier_wake in overlapping
             # A sender can record the return long after the process has exited.
-            # Use the earlier prelaunch check or an observed overlap instead.
-            return all(row["checked_at"] >= visible_at or earlier_wake in running
-                       or (earlier_wake in before_exec and visible_at <= current["created"])
-                       for visible_at, running in eligible)
+            # Prefer evidence that the earlier CLI had yet to start.
+            needs_live_cli = [running for visible_at, running, pre_exec in eligible
+                              if row["checked_at"] < visible_at and earlier_wake not in pre_exec
+                              and not (earlier_wake in before_exec and visible_at <= current["created"])]
+            if not needs_live_cli:
+                return True
+            if not all(earlier_wake in running for running in needs_live_cli):
+                return False
+            # A live CLI may already have enqueued and been acted on. Read its
+            # ACK evidence in the transaction that can record a terminal skip.
+            return db.execute("SELECT 1 FROM message_wakes w JOIN messages m ON m.id=w.message_id "
+                              "WHERE w.wake_id=? AND m.read_at>=? LIMIT 1",
+                              (earlier_wake, row["checked_at"])).fetchone() is None
 
         covering = (row for row in earlier if could_cover(row))
         reason, pending_earlier = _queue_conflict(db, covering, EARLIER_CHECKED, now)
@@ -956,6 +955,7 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
         db.execute("UPDATE wake_signals SET state=?,detail=? WHERE id=?",
                    (state, json.dumps({**detail, "finished_at": now}), wake))
         db.execute("DELETE FROM wake_queue_launches WHERE wake_id=?", (wake,))
+        db.execute("DELETE FROM wake_queue_ack_checks WHERE wake_id=?", (wake,))
         db.execute("DELETE FROM wake_queue_processes WHERE wake_id=?", (wake,))
         db.execute("DELETE FROM wake_queue_overlaps WHERE wake_id=?", (wake,))
         _record_collected_messages(db, collected)
@@ -973,6 +973,8 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
             if reason is None:
                 # Publish the decision so the launcher can claim it before exec.
                 db.execute("UPDATE wake_queue_checks SET checked_at=? WHERE wake_id=?", (now, wake))
+                db.execute("INSERT OR REPLACE INTO wake_queue_ack_checks VALUES (?,?)",
+                           (wake, acknowledged_count(db, wake)))
                 return None  # Release the transaction before invoking the queue.
             outcome = {**detail, skip_flag: True, "reason": reason}
             # Keep the terminal state readable by older clients.
@@ -1042,7 +1044,7 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
         with db:
             db.execute("INSERT OR IGNORE INTO wake_held VALUES (?)", (message_id,))
         return None
-    visible_at, running = visibility
+    visible_at, running, before_exec = visibility
     with db:
         db.execute("BEGIN IMMEDIATE")  # Concurrent senders and inbox reads see each other.
         # A message ID predates mailbox assignment. Compare the read that
@@ -1062,8 +1064,12 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
                 db.execute("UPDATE messages SET detail=? WHERE id=?", (json.dumps(detail), message_id))
             return None
         now = time.time()
-        db.execute("INSERT OR IGNORE INTO wake_mailbox_visibility VALUES (?,?,?)",
-                   (message_id, visible_at, json.dumps(running)))
+        # Keep the combined list readable by earlier builds and record which
+        # observations proved that the CLI had yet to start.
+        saved = db.execute("INSERT OR IGNORE INTO wake_mailbox_visibility VALUES (?,?,?)",
+                           (message_id, visible_at, json.dumps(running + before_exec)))
+        if saved.rowcount and before_exec:
+            db.execute("INSERT INTO wake_mailbox_pre_exec VALUES (?,?)", (message_id, json.dumps(before_exec)))
         current = outstanding(db, chat, now)
         if current is not None:
             if current["state"] not in OUTSTANDING:
