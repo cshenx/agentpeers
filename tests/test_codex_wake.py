@@ -814,12 +814,33 @@ class MixedVersionWake(Base):
         self.send_with_pending_named_wake(fake, during_ownership, during_followup=during_followup)
         self.assertEqual(fake.calls, [])
         ident = pending[0]["id"]
-        self.assertEqual(self.bridge.get(ident)["wake"]["state"], "skipped")
+        current = self.bridge.get(ident)
+        self.assertEqual(current["wake"]["state"], "skipped")
+        self.assertEqual(current["receipt"], "saved unread; not woken: follow-up no longer eligible")
         with self.legacy.Bridge() as old:
             receipt = old.get(ident)
             self.assertEqual(receipt["receipt"], "saved unread; wake failed, not retried")
             self.assertFalse(receipt["wake"]["detail"]["queue_attempted"])
             self.assertEqual(old.ack(ident, alternate)["receipt"], "read")
+
+    def test_legacy_client_can_collect_and_acknowledge_a_skipped_initial_wake(self):
+        fake = Fake()
+        codex_wake.turn_on(self.bridge.db, C)
+        with self.legacy.Bridge() as old, patch.object(self.legacy.native, "codex_sessions", return_value=[]):
+            def collect(_):
+                self.assertEqual(len(old.inbox(C, unread=True)), 1)
+                return {"app": APP}
+
+            with patch.object(codex_wake, "ownership", side_effect=collect):
+                message = self.send(fake)
+            self.assertEqual(message["receipt"],
+                             "saved unread; not woken: the recipient collected its inbox before queueing")
+            receipt = old.get(message["id"])
+            self.assertEqual(receipt["wake"]["state"], "failed")
+            self.assertEqual(receipt["receipt"], "saved unread; wake failed, not retried")
+            self.assertIsNone(receipt["read_at"])
+            self.assertEqual(old.ack(message["id"], C)["receipt"], "read")
+        self.assertEqual(fake.calls, [])
 
     def assert_shared_wake(self, current, old, old_first, state, fake, receipt):
         writer, follower = (old, current) if old_first else (current, old)
@@ -1181,39 +1202,84 @@ class Concurrency(Base):
                 resume.set()
             return pending.result(timeout=10)
 
-    def assert_initial_wake_stops(self, change, *, acknowledged=False):
+    def assert_initial_wake_receipt(self, message, reason, *, acknowledged=False):
+        wake = message["wake"]
+        self.assertEqual(wake["state"], "initial_skipped")
+        self.assertEqual(wake["detail"]["reason"], reason)
+        self.assertFalse(wake["detail"]["queue_attempted"])
+        self.assertFalse(wake["detail"]["link_attempted"])
+        stored = self.bridge.db.execute("SELECT state FROM wake_signals WHERE id=?", (wake["id"],)).fetchone()
+        self.assertEqual(stored["state"], "failed")
+        self.assertEqual(message["read_at"] is not None, acknowledged)
+        self.assertTrue(message["mailbox_available"])
+        if acknowledged:
+            self.assertEqual(message["receipt"], "read")
+            self.assertEqual(message["delivery"], "read")
+        else:
+            expected = "saved unread; not woken: " + reason
+            self.assertEqual(wake["receipt"], expected)
+            self.assertEqual(message["receipt"], expected)
+            self.assertEqual(message["delivery"], "unavailable")
+            self.assertTrue(message["delivery_note"].startswith(
+                "Saved unread; not woken: " + reason + ". Not delivered."))
+            self.assertIn("Do not resend", message["delivery_note"])
+
+    def assert_initial_wake_stops(self, change, reason, *, acknowledged=False):
         fake = Fake()
         message = self.send_with_pending_initial_wake(fake, change)
         self.assertEqual(fake.calls, [])
-        self.assertEqual(message["wake"]["state"], "failed")
-        self.assertFalse(message["wake"]["detail"]["queue_attempted"])
-        self.assertFalse(message["wake"]["detail"]["link_attempted"])
-        self.assertEqual(message["read_at"] is not None, acknowledged)
-        self.assertTrue(message["mailbox_available"])
+        self.assert_initial_wake_receipt(message, reason, acknowledged=acknowledged)
 
         codex_wake.turn_on(self.bridge.db, C)
         reused = self.send(fake, "first exact send", ident=message["id"])
         self.assertTrue(reused["reused_id"])
         self.assertEqual(reused["wake"], message["wake"])
         self.assertEqual(fake.calls, [])
+        return message
 
     def test_initial_wake_stops_after_inbox_collection(self):
         def collect(message_id):
             self.assertIn(message_id, {row["id"] for row in self.bridge.inbox(C, unread=True)})
 
-        self.assert_initial_wake_stops(collect)
+        self.assert_initial_wake_stops(collect, "the recipient collected its inbox before queueing")
 
     def test_initial_wake_stops_after_acknowledgment(self):
         def acknowledge(message_id):
             self.assertIsNotNone(self.bridge.ack(message_id, C)["read_at"])
 
-        self.assert_initial_wake_stops(acknowledge, acknowledged=True)
+        self.assert_initial_wake_stops(acknowledge, "no unread messages remained for this wake", acknowledged=True)
 
     def test_initial_wake_stops_after_chat_opt_out(self):
-        self.assert_initial_wake_stops(lambda _: codex_wake.turn_off(self.bridge.db, C, C))
+        fake, followers = Fake(), []
+
+        def opt_out(_):
+            followers.append(self.send(fake, "shares the initial wake"))
+            codex_wake.turn_off(self.bridge.db, C, C)
+
+        reason = "wake was turned off before queueing"
+        first = self.assert_initial_wake_stops(opt_out, reason)
+        follower = self.bridge.get(followers[0]["id"])
+        self.assertEqual(follower["wake"]["id"], first["wake"]["id"])
+        self.assertTrue(follower["wake"]["coalesced"])
+        self.assert_initial_wake_receipt(follower, reason)
+        self.assertIn("The earlier wake was skipped because " + reason, follower["wake"]["note"])
+        self.assertEqual(fake.calls, [])
 
     def test_initial_wake_stops_after_global_opt_out(self):
-        self.assert_initial_wake_stops(lambda _: codex_wake.turn_off(self.bridge.db, everything=True))
+        self.assert_initial_wake_stops(lambda _: codex_wake.turn_off(self.bridge.db, everything=True),
+                                       "wake was turned off before queueing")
+
+    def test_earlier_initial_skip_receipt_uses_its_recorded_reason(self):
+        cases = (("Wake was turned off before queueing.", "wake was turned off before queueing"),
+                 ("The reserved wake is no longer eligible.", "the reserved wake was no longer eligible"))
+        for stored, expected in cases:
+            with self.subTest(reason=stored):
+                detail = {"reason": stored, "queue_attempted": False, "link_attempted": False, "owner": {"app": APP}}
+                with patch.object(codex_wake, "run_wake", return_value=("failed", detail)):
+                    message = self.send(Fake())
+                self.assertEqual(message["wake"]["state"], "initial_skipped")
+                self.assertEqual(message["receipt"], "saved unread; not woken: " + expected)
+                self.assertIn("not woken: " + expected, message["delivery_note"])
 
     def test_new_wake_supersedes_initial_wake_during_ownership(self):
         fake, newer = Fake(), []
@@ -1224,11 +1290,14 @@ class Concurrency(Base):
             self.assertEqual(newer[0]["wake"]["state"], "queued")
 
         older = self.send_with_pending_initial_wake(fake, collect_and_send)
-        self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
         self.assertNotEqual(older["wake"]["id"], newer[0]["wake"]["id"])
-        self.assertFalse(older["wake"]["detail"]["queue_attempted"])
-        self.assertFalse(older["wake"]["detail"]["link_attempted"])
+        reason = "a newer wake reservation superseded it"
+        self.assert_initial_wake_receipt(older, reason)
+        reused = self.send(fake, "first exact send", ident=older["id"])
+        self.assertTrue(reused["reused_id"])
+        self.assert_initial_wake_receipt(reused, reason)
         self.assertEqual(self.bridge.get(newer[0]["id"])["wake"], newer[0]["wake"])
+        self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
 
     def test_initial_wake_remains_eligible_with_an_unread_coalesced_message(self):
         fake, coalesced = Fake(), []

@@ -72,6 +72,11 @@ COALESCED_NOTES = {
     "link_uncertain": "The signal was queued. The app link request timed out and its outcome is unknown.",
     "link_failed": "The signal was queued. The app link request failed.",
 }
+# Initial skips from earlier 0.11.5 builds recorded only these reasons.
+LEGACY_INITIAL_SKIP_REASONS = {
+    "Wake was turned off before queueing.": "wake was turned off before queueing",
+    "The reserved wake is no longer eligible.": "the reserved wake was no longer eligible",
+}
 
 
 def overridden():
@@ -214,8 +219,11 @@ def record_inbox_read(db, chat):
 
 def wake_outcome(state, detail):
     """Report detailed wake outcomes without changing the stored states older clients read."""
-    if state == "failed" and detail.get("followup_skipped"):
-        return "skipped"
+    if state == "failed":
+        if detail.get("followup_skipped"):
+            return "skipped"
+        if detail.get("initial_skipped") or detail.get("reason") in LEGACY_INITIAL_SKIP_REASONS:
+            return "initial_skipped"
     if detail.get("queued_message") and detail.get("link_attempted"):
         if state == "uncertain":
             return "link_uncertain"
@@ -234,21 +242,29 @@ def outstanding(db, chat, now):
     already be past that read), once every message it covers is read, or after
     COALESCE_SECONDS. A failed wake or a failed app link never covers them.
     """
-    row = db.execute("SELECT * FROM wake_signals WHERE chat=? ORDER BY created DESC LIMIT 1", (chat,)).fetchone()
-    if row is None or now - row["created"] > COALESCE_SECONDS:
-        return None
+    row = _latest_wake(db, chat)
+    return row if row is not None and _outstanding_ineligibility(db, chat, row, now) is None else None
+
+
+def _latest_wake(db, chat):
+    return db.execute("SELECT * FROM wake_signals WHERE chat=? ORDER BY created DESC LIMIT 1", (chat,)).fetchone()
+
+
+def _outstanding_ineligibility(db, chat, row, now):
+    if now - row["created"] > COALESCE_SECONDS:
+        return "the wake reservation expired"
     if row["state"] not in OUTSTANDING:
         detail = json.loads(row["detail"]) if row["detail"] else {}
         if wake_outcome(row["state"], detail) != "link_uncertain":
-            return None
+            return "the wake reservation is no longer active"
     # Older clients still write inbox reads under the chat's literal UUID spelling.
     read_at = db.execute("SELECT MAX(read_at) FROM inbox_reads WHERE codex_session_key(chat)=?",
                          (chat,)).fetchone()[0]
     if read_at is not None and read_at >= row["created"]:
-        return None
+        return "the recipient collected its inbox before queueing"
     unread = db.execute("SELECT 1 FROM message_wakes w JOIN messages m ON m.id=w.message_id "
                         "WHERE w.wake_id=? AND m.read_at IS NULL LIMIT 1", (row["id"],)).fetchone()
-    return row if unread else None
+    return None if unread else "no unread messages remained for this wake"
 
 
 def queue_binary():
@@ -393,17 +409,18 @@ def ownership(ident):
 
 
 def _initial_wake_ineligibility(db, chat, wake):
-    try:
-        with db:
-            db.execute("BEGIN")  # Release the read snapshot before running Codex.
-            if not enabled(db, chat):
-                return "Wake was turned off before queueing."
-            current = outstanding(db, chat, time.time())
-            if current is None or current["id"] != wake or current["state"] != "queueing":
-                return "The reserved wake is no longer eligible."
-    except sqlite3.Error as exc:
-        return "Could not verify wake eligibility: " + str(exc)
-    return None
+    with db:
+        db.execute("BEGIN")  # Release the read snapshot before running Codex.
+        if not enabled(db, chat):
+            return "wake was turned off before queueing"
+        current = _latest_wake(db, chat)
+        if current is None:
+            return "the wake reservation no longer exists"
+        if current["id"] != wake:
+            return "a newer wake reservation superseded it"
+        if current["state"] != "queueing":
+            return "the wake reservation is no longer pending"
+        return _outstanding_ineligibility(db, chat, current, time.time())
 
 
 def run_wake(chat, *, requested_to, root, before_queue=None, check_initial_eligibility=None):
@@ -437,9 +454,12 @@ def run_wake(chat, *, requested_to, root, before_queue=None, check_initial_eligi
         # Older clients need a known terminal state to format the receipt.
         return "failed", {**detail, "followup_skipped": True, "reason": "The follow-up is no longer eligible."}
     if check_initial_eligibility is not None:
-        reason = check_initial_eligibility()
+        try:
+            reason = check_initial_eligibility()
+        except sqlite3.Error as exc:
+            return "failed", {**detail, "reason": "Could not verify wake eligibility: " + str(exc)}
         if reason is not None:
-            return "failed", {**detail, "reason": reason}
+            return "failed", {**detail, "initial_skipped": True, "reason": reason}
     detail.update(queue_attempted=True, codex=binary)
     try:
         result = subprocess.run([binary, "queue", "--thread", ident, "--message", WAKE_TEXT],
@@ -563,19 +583,25 @@ def receipt(db, message_id, read_at):
         return None
     detail = json.loads(row["detail"]) if row["detail"] else {}
     state = wake_outcome(row["state"], detail)
+    receipt_text = RECEIPTS.get(state, "saved unread")
+    if state == "initial_skipped":
+        reason = LEGACY_INITIAL_SKIP_REASONS.get(detail["reason"], detail["reason"])
+        receipt_text = "saved unread; not woken: " + reason
     wake = {"id": row["id"], "chat": row["chat"], "state": state, "queued_at": row["created"],
             "coalesced": bool(row["coalesced"]), "detail": detail,
-            "receipt": "read" if read_at else RECEIPTS.get(state, "saved unread")}
+            "receipt": "read" if read_at else receipt_text}
     if wake["coalesced"]:
         note = ["AgentPeers associated this message with an earlier wake and made no separate wake attempt."]
         if read_at:
             note.append("The recipient has acknowledged this message.")
         else:
-            if state in COALESCED_NOTES:
+            if state == "initial_skipped":
+                note.append("The earlier wake was skipped because " + reason + ".")
+            elif state in COALESCED_NOTES:
                 note.append(COALESCED_NOTES[state])
             if detail.get("link_attempted") is False:
                 note.append("The app link was never attempted.")
-            if state in ("uncertain", "failed", "link_uncertain", "link_failed"):
+            if state in ("uncertain", "failed", "initial_skipped", "link_uncertain", "link_failed"):
                 note.append("AgentPeers will never retry it automatically.")
         wake["note"] = " ".join(note)
     wake["proof"] = "A queued wake is not delivery or a read. The receiving chat marks the peer message read by acknowledging or replying."
