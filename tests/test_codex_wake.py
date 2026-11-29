@@ -1,6 +1,7 @@
 """Opt-in wake for Codex chats with no live route (0.11). codex queue and open are always stubbed."""
 from concurrent.futures import ThreadPoolExecutor
 import errno
+from contextlib import closing
 import hashlib
 import importlib
 import io
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import sqlite3
 import subprocess
 from subprocess import run as run_process
 import sys
@@ -768,25 +770,46 @@ class MixedVersionWake(Base):
         if sys.modules[package].__version__ != "0.11.4":
             raise AssertionError("mixed wake fixture requires an AgentPeers 0.11.4 source tree")
 
-    def legacy_mcp(self, actor, tool, **arguments):
+    def legacy_mcp(self, actor, tool, *, render_gate=None, **arguments):
         child = """
+from pathlib import Path
 import sys
+import time
 sys.path.insert(0, sys.argv[1])
 from _agentpeers_0114 import mcp, native
 native.claude_sessions = native.codex_sessions = lambda: []
+if sys.argv[3]:
+    from _agentpeers_0114.core import Bridge
+    get = Bridge.get
+    reached = Path(sys.argv[3])
+    release = reached.with_suffix('.release_render')
+
+    def gated_get(self, *args, **kwargs):
+        self.db.execute('PRAGMA busy_timeout=0')
+        reached.touch()
+        deadline = time.monotonic() + 5
+        while not release.exists():
+            if time.monotonic() >= deadline:
+                raise AssertionError('fixture did not release inbox rendering')
+            time.sleep(0.005)
+        return get(self, *args, **kwargs)
+
+    Bridge.get = gated_get
 mcp.serve(actor=sys.argv[2])
 """
         requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize"},
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                      "params": {"name": tool, "arguments": arguments}}]
         source = Path(self.legacy.__file__).resolve().parents[1]
-        proc = run_process([sys.executable, "-I", "-B", "-c", child, str(source), actor],
+        proc = run_process([sys.executable, "-I", "-B", "-c", child, str(source), actor, str(render_gate or "")],
                            input="".join(json.dumps(request) + "\n" for request in requests),
                            env={"AGENTPEERS_HOME": str(self.bridge.root)}, cwd=self.bridge.root,
                            check=True, text=True, capture_output=True, timeout=10)
         initialized, response = map(json.loads, proc.stdout.splitlines())
         self.assertEqual(initialized["result"]["serverInfo"]["version"], "0.11.4")
         result = response["result"]
+        if render_gate:
+            return result
         self.assertFalse(result.get("isError"), result)
         return json.loads(result["content"][0]["text"])
 
@@ -876,6 +899,81 @@ mcp.serve(actor=sys.argv[2])
                 queued_by = exact_id if late else lead_id
                 self.assertEqual(effects, [[queued_by, "queue"], [queued_by, "open"]])
 
+    def test_locked_legacy_inbox_preserves_pending_wakes_and_retirement_receipts(self):
+        cases = (("before reservation", NAME, "delivery"), ("initial wake", C, "1"),
+                 ("name retirement", NAME, "1"), ("exact follow-up", NAME, "1,2"))
+        for phase, to, gates in cases:
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 patch.object(self, "bridge", bridge), ThreadPoolExecutor(max_workers=2) as workers:
+                root = Path(directory)
+                lead_id = str(uuid.uuid4())
+                retire = phase in ("name retirement", "exact follow-up")
+                name = NAME if to == NAME else ""
+                render = root / f"{lead_id}.render"
+                release_render = render.with_suffix(".release_render")
+                codex_wake.turn_on(bridge.db, C)
+                lead = workers.submit(self.fixture_send, root, lead_id, to, named=name, gates=gates)
+                fake = Fake()
+                try:
+                    if phase == "before reservation":
+                        self.wait_for_fixture_gate(root, lead_id, "delivery", lead)
+                        self.assertIsNone(bridge.get(lead_id)["wake"])
+                    else:
+                        self.wait_for_fixture_owner(root, lead_id, 1, lead)
+                        self.assertEqual(bridge.get(lead_id)["wake"]["state"], "queueing")
+                    if retire:
+                        exact = self.send(fake, "exact follower")
+                        self.assertTrue(exact["wake"]["coalesced"])
+                        self.assertEqual(exact["wake"]["id"], bridge.get(lead_id)["wake"]["id"])
+                    if phase == "exact follow-up":
+                        self.set_retirement_registry([{"retired": NAME, "replacement": None}])
+                        (root / f"{lead_id}.release1").touch()
+                        self.wait_for_fixture_owner(root, lead_id, 2, lead)
+                        self.assertEqual(bridge.get(exact["id"])["wake"]["state"], "queueing")
+
+                    reader = workers.submit(self.legacy_mcp, C, "inbox", unread=True, render_gate=render)
+                    self.wait_for_fixture_gate(root, lead_id, "render", reader)
+                    self.assertEqual([row[0] for row in bridge.db.execute("SELECT chat FROM inbox_reads")], [C])
+                    self.assertIsNone(bridge.db.execute("SELECT 1 FROM inbox_collections").fetchone())
+                    with closing(sqlite3.connect(root / "messages.sqlite3", isolation_level=None)) as lock:
+                        lock.execute("BEGIN EXCLUSIVE")
+                        release_render.touch()
+                        result = reader.result(timeout=5)
+                    self.assertEqual(result, {"isError": True, "content": [{"type": "text", "text": "database is locked"}]})
+                    if phase == "name retirement":
+                        self.set_retirement_registry([{"retired": NAME, "replacement": None}])
+                finally:
+                    release_render.touch()
+                    for gate in gates.split(","):
+                        (root / f"{lead_id}.release{gate}").touch()
+
+                sent = lead.result(timeout=10)
+                retry = self.fixture_send(root, lead_id, to, named=name)
+                self.assertTrue(retry["reused_id"])
+                self.assertIsNotNone(sent["wake"], sent["receipt"])
+                for receipt in (sent, bridge.get(lead_id), retry):
+                    self.assertEqual(receipt["wake"], sent["wake"])
+                    self.assertEqual(receipt["wake"]["state"], "refused_retired" if retire else "queued")
+                    self.assertIsNone(receipt["read_at"])
+                    for field in ("delivery_note", "destination_note"):
+                        self.assertNotIn(INBOX_SELECTION, receipt[field])
+                if retire:
+                    self.assertFalse(sent["wake"]["detail"]["queue_attempted"])
+                    self.assertFalse(sent["wake"]["detail"]["link_attempted"])
+                    follower = bridge.get(exact["id"])
+                    self.assertNotEqual(follower["wake"]["id"], sent["wake"]["id"])
+                    self.assertEqual(follower["wake"]["state"], "queued")
+                    self.assertIsNone(follower["read_at"])
+                    for field in ("delivery_note", "destination_note"):
+                        self.assertNotIn(INBOX_SELECTION, follower[field])
+                effects = (root / "queue-effects.jsonl").read_text().splitlines()
+                self.assertEqual([json.loads(line) for line in effects], [[lead_id, "queue"], [lead_id, "open"]])
+                self.assertEqual(fake.calls, [])
+                ids = {row["id"] for row in self.legacy_mcp(C, "inbox", unread=True)}
+                self.assertEqual(ids, {lead_id, exact["id"]} if retire else {lead_id})
+
+
     def test_newer_legacy_reservation_only_supersedes_if_it_could_queue(self):
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
         cases = (("refusal", "refused_uncertain", []), ("pending", "queued", ["queue", "open"]),
@@ -915,6 +1013,8 @@ mcp.serve(actor=sys.argv[2])
                         collected = {row["id"] for row in self.legacy_mcp(C, "inbox", unread=True)}
                         self.assertIn(canonical, collected)
                         self.assertNotIn(missed["id"], collected)
+                        if phase == "before follow-up reservation":
+                            self.assertEqual(self.legacy_mcp(C, "acknowledge", id=canonical)["receipt"], "read")
 
                         if outcome == "pending":
                             pending = workers.submit(self.fixture_send, root, newer_id, C, legacy=True, gates="1")
@@ -997,7 +1097,7 @@ mcp.serve(actor=sys.argv[2])
                         self.assertTrue(reused["reused_id"])
                         self.assertEqual(reused["wake"], receipt["wake"])
                         if outcome in ("pending", "queued", "queue timeout", "link timeout", "named queued"):
-                            # A skipped receipt for the collected canonical follower must not eclipse the live wake.
+                            # A skipped wake for the acknowledged follower must not eclipse the live wake.
                             self.assertEqual(bridge.get(canonical)["wake"]["state"], "skipped")
                             follower = self.send(fake, "new current send after the name refusal")
                             legacy_follower = self.fixture_send(root, str(uuid.uuid4()), C, legacy=True)
@@ -1067,24 +1167,16 @@ mcp.serve(actor=sys.argv[2])
                             self.assertEqual(exact["state"], "skipped", exact["detail"])
                             self.assertNotEqual(exact["id"], sent["wake"]["id"])
                     else:
-                        unseen = alternate if scope == "legacy canonical" else C
-                        queued = bridge.get(messages[unseen])["wake"]
-                        self.assertEqual(queued["state"], "queued", queued["detail"])
                         self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
-                        missed = bridge.get(messages[unseen])
-                        seen = C if unseen == alternate else alternate
-                        collected = bridge.get(messages[seen])
-                        for field in ("delivery_note", "destination_note"):
-                            self.assertNotIn(INBOX_SELECTION, missed[field])
-                            self.assertIn(INBOX_SELECTION, collected[field])
-                            self.assertNotIn("skipped queueing", missed[field])
+                        canonical, alternate_mail = (bridge.get(messages[address]) for address in (C, alternate))
+                        self.assertEqual(canonical["wake"]["id"], alternate_mail["wake"]["id"])
+                        for receipt in (canonical, alternate_mail):
+                            self.assertEqual(receipt["wake"]["state"], "queued", receipt["wake"]["detail"])
+                            self.assertIsNone(receipt["read_at"])
+                            for field in ("delivery_note", "destination_note"):
+                                self.assertNotIn(INBOX_SELECTION, receipt[field])
                         if phase != "initial":
-                            self.assertNotEqual(queued["id"], sent["wake"]["id"])
-                        if phase == "before follow-up reservation":
-                            self.assertEqual(collected["wake"]["state"], "skipped")
-                            self.assertIsNone(collected["read_at"])
-                        else:
-                            self.assertNotIn("skipped queueing", collected["delivery_note"])
+                            self.assertNotEqual(canonical["wake"]["id"], sent["wake"]["id"])
 
     def test_newer_refusal_before_queue_preserves_pending_uncollected_work(self):
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
@@ -1197,7 +1289,7 @@ mcp.serve(actor=sys.argv[2])
             actor = alternate if recipient == C else C
             if reader == "legacy literal":
                 actor = recipient
-            collected = reader != "legacy equivalent"
+            visible = reader != "legacy equivalent"
             with self.subTest(to=to, reader=reader), tempfile.TemporaryDirectory() as root, \
                  patch.dict(os.environ, {"AGENTPEERS_HOME": root}), Bridge() as bridge, \
                  patch.object(self, "bridge", bridge), patch.object(native, "codex_sessions", return_value=inventory):
@@ -1212,16 +1304,18 @@ mcp.serve(actor=sys.argv[2])
                             rows = inbox_bridge.inbox(actor, unread=True)
                     else:
                         rows = self.legacy_mcp(actor, "inbox", unread=True)
-                    self.assertEqual([row["id"] for row in rows], [ident] if collected else [])
+                    self.assertEqual([row["id"] for row in rows], [ident] if visible else [])
                     self.assertEqual(bridge.db.execute("SELECT count(*) FROM wake_signals").fetchone()[0], 0)
                     raise no_route()
 
                 with patch.object(native, "send_codex", side_effect=collect):
                     sent = self.send(fake, to=to)
                 self.assertIsNone(sent["read_at"])
-                if not collected:
+                if reader != "current":
                     self.assertEqual(sent["wake"]["state"], "queued")
                     self.assertNotIn("wake_skip_reason", sent["detail"])
+                    for field in ("delivery_note", "destination_note"):
+                        self.assertNotIn(INBOX_SELECTION, sent[field])
                     self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
                     continue
 
@@ -1247,8 +1341,7 @@ mcp.serve(actor=sys.argv[2])
                 self.assertIsNone(old_status["wake"])
                 self.assertIsNone(old_status["read_at"])
                 self.assertEqual(old_status["detail"]["wake_skip_reason"], sent["detail"]["wake_skip_reason"])
-                acknowledgment = (bridge.ack(ident, actor) if reader == "current" else
-                                  self.legacy_mcp(actor, "acknowledge", id=ident))
+                acknowledgment = bridge.ack(ident, actor)
                 self.assertEqual(acknowledgment["delivery"], "read")
                 acked = self.send(fake, to=to, ident=ident)
                 self.assertTrue(acked["reused_id"])
@@ -1440,27 +1533,34 @@ mcp.serve(actor=sys.argv[2])
 
                     ident = pending[0]
                     wake = current["wake"]
-                    self.assertEqual(wake["state"], "initial_skipped" if phase == "initial" else "skipped")
-                    self.assertEqual(wake["detail"]["reason"], reason)
-                    self.assertEqual(current["receipt"], "saved unread; not woken: " + reason)
-                    self.assertFalse(wake["detail"]["queue_attempted"])
-                    self.assertFalse(wake["detail"]["link_attempted"])
+                    if legacy:
+                        self.assertEqual(wake["state"], "queued")
+                        self.assertEqual(current["receipt"], "saved unread; wake queued")
+                    else:
+                        self.assertEqual(wake["state"], "initial_skipped" if phase == "initial" else "skipped")
+                        self.assertEqual(wake["detail"]["reason"], reason)
+                        self.assertEqual(current["receipt"], "saved unread; not woken: " + reason)
+                    self.assertIs(wake["detail"]["queue_attempted"], legacy)
+                    self.assertIs(wake["detail"]["link_attempted"], legacy)
                     self.assertEqual(current["delivery"], "unavailable")
                     self.assertIsNone(current["read_at"])
                     self.assertIsNone(current["read_by"])
                     ack_only = bridge.get(pending[1])
                     self.assertEqual(ack_only["delivery"], "read")
                     for field in ("delivery_note", "destination_note"):
-                        self.assertIn(INBOX_SELECTION, current[field])
-                        self.assertIn("AgentPeers skipped queueing a wake signal.", current[field])
-                        self.assertIn("Acknowledgment is still pending.", current[field])
-                        self.assertIn("Task completion requires separate evidence.", current[field])
-                        self.assertNotIn("to collect", current[field])
-                        self.assertNotIn("can collect", current[field])
                         self.assertNotIn(INBOX_SELECTION, ack_only[field])
+                        if legacy:
+                            self.assertNotIn(INBOX_SELECTION, current[field])
+                        else:
+                            self.assertIn(INBOX_SELECTION, current[field])
+                            self.assertIn("AgentPeers skipped queueing a wake signal.", current[field])
+                            self.assertIn("Acknowledgment is still pending.", current[field])
+                            self.assertIn("Task completion requires separate evidence.", current[field])
+                            self.assertNotIn("to collect", current[field])
+                            self.assertNotIn("can collect", current[field])
 
                     old = self.legacy_mcp(to, "message_status", id=ident)
-                    self.assertEqual(old["wake"]["state"], "failed")
+                    self.assertEqual(old["wake"]["state"], "queued" if legacy else "failed")
                     self.assertEqual(old["wake"]["detail"], wake["detail"])
                     self.assertIsNone(old["read_at"])
                     wake_count = bridge.db.execute("SELECT count(*) FROM wake_signals").fetchone()[0]
@@ -1476,13 +1576,16 @@ mcp.serve(actor=sys.argv[2])
                     self.assertEqual((again["read_at"], again["read_by"]), (ack["read_at"], actor))
                     self.assertEqual(again["wake"]["id"], wake["id"])
                     for field in ("delivery_note", "destination_note"):
-                        self.assertIn(INBOX_SELECTION, again[field])
-                        self.assertIn("The recipient has acknowledged it.", again[field])
                         self.assertNotIn("Client receipt is unconfirmed.", again[field])
-                        self.assertIn("Task completion requires separate evidence.", again[field])
                         self.assertNotIn("still pending", again[field])
+                        if legacy:
+                            self.assertNotIn(INBOX_SELECTION, again[field])
+                        else:
+                            self.assertIn(INBOX_SELECTION, again[field])
+                            self.assertIn("The recipient has acknowledged it.", again[field])
+                            self.assertIn("Task completion requires separate evidence.", again[field])
                     self.assertEqual(bridge.db.execute("SELECT count(*) FROM wake_signals").fetchone()[0], wake_count)
-                    self.assertEqual(fake.calls, [])
+                    self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()] if legacy else [])
 
     def test_reserved_exact_followup_checks_the_requested_routes_of_legacy_followers(self):
         follower_name = "other-fixture-name"
@@ -1578,7 +1681,7 @@ mcp.serve(actor=sys.argv[2])
         codex_wake.turn_on(self.bridge.db, C)
         with self.legacy.Bridge() as old, patch.object(self.legacy.native, "codex_sessions", return_value=[]):
             def collect(_):
-                self.assertEqual(len(old.inbox(C, unread=True)), 1)
+                self.assertEqual(len(self.bridge.inbox(C, unread=True)), 1)
                 return {"app": APP}
 
             with patch.object(codex_wake, "ownership", side_effect=collect):
@@ -1589,6 +1692,7 @@ mcp.serve(actor=sys.argv[2])
             self.assertEqual(receipt["wake"]["state"], "failed")
             self.assertEqual(receipt["receipt"], "saved unread; wake failed, not retried")
             self.assertIsNone(receipt["read_at"])
+            self.assertEqual([row["id"] for row in old.inbox(C, unread=True)], [message["id"]])
             self.assertEqual(old.ack(message["id"], C)["receipt"], "read")
         self.assertEqual(fake.calls, [])
 

@@ -224,8 +224,8 @@ def annotate(sessions):
 def record_inbox_selection(db, chat, message_ids):
     """Stage inbox wake evidence in the caller's write transaction."""
     now = time.time()
-    # Keep the legacy watermark for old senders. They also write it, so even a
-    # canonical key there cannot prove that the read included other spellings.
+    # Keep the shared watermark for old senders. A 0.11.4 reader commits it
+    # before preparing its response, so it cannot establish selection.
     db.execute("INSERT INTO inbox_reads VALUES (?,?) ON CONFLICT(chat) DO UPDATE SET read_at=excluded.read_at",
                (chat, now))
     if chat.startswith("codex:"):
@@ -252,10 +252,9 @@ def wake_outcome(state, detail):
     return state
 
 
-# Legacy watermarks cover literal spellings. A handoff requires a per-message selection.
 COLLECTION_START = "max(s.created,m.created,coalesce(j.joined_at,s.created))"
 INBOX_SELECTED = "EXISTS (SELECT 1 FROM inbox_collections i WHERE i.message_id=m.id)"
-UNCOLLECTED = "m.read_at IS NULL AND NOT " + INBOX_SELECTED + " AND (r.read_at IS NULL OR r.read_at < " + COLLECTION_START + ")"
+UNCOLLECTED = "m.read_at IS NULL AND NOT " + INBOX_SELECTED
 EXACT_ROUTE = "codex_session_key(m.recipient)=? AND codex_session_key(mr.requested_to)=?"
 
 
@@ -263,23 +262,18 @@ def _uncollected_messages(db, wake):
     # Messages stored before route metadata used the mailbox address directly.
     return db.execute("SELECT coalesce(mr.requested_to,m.recipient) "
                       "FROM message_wakes w JOIN messages m ON m.id=w.message_id "
-                      "JOIN wake_signals s ON s.id=w.wake_id "
                       "LEFT JOIN message_routes mr ON mr.message_id=m.id "
-                      "LEFT JOIN wake_joins j ON j.message_id=m.id "
-                      "LEFT JOIN inbox_reads r ON r.chat=m.recipient "
                       "WHERE w.wake_id=? AND " + UNCOLLECTED, (wake,))
 
 
 def _collected_message_ids(db, wake):
-    # Only credit a watermark whose inbox could see this message. For already
-    # acknowledged messages, an unread-only inbox call after the ack proves nothing.
+    # Only credit the 0.11.5 watermark for messages its inbox could see. An
+    # unread-only inbox call after acknowledgment proves nothing about that message.
     return [row[0] for row in db.execute(
         "SELECT m.id FROM message_wakes w JOIN messages m ON m.id=w.message_id "
         "JOIN wake_signals s ON s.id=w.wake_id LEFT JOIN wake_joins j ON j.message_id=m.id "
-        "LEFT JOIN inbox_reads r ON r.chat=m.recipient "
         "LEFT JOIN codex_inbox_reads c ON c.chat=s.chat AND c.chat=codex_session_key(m.recipient) "
-        "WHERE w.wake_id=? AND (" + INBOX_SELECTED + " OR (r.read_at >= " + COLLECTION_START + " "
-        "AND (m.read_at IS NULL OR r.read_at < m.read_at)) OR (c.read_at >= " + COLLECTION_START + " "
+        "WHERE w.wake_id=? AND (" + INBOX_SELECTED + " OR (c.read_at >= " + COLLECTION_START + " "
         "AND (m.read_at IS NULL OR c.read_at < m.read_at)))", (wake,))]
 
 
@@ -301,8 +295,8 @@ def outstanding(db, chat, now):
         detail = json.loads(row["detail"]) if row["detail"] else {}
         if wake_outcome(row["state"], detail) != "link_uncertain":
             return None
-    # Even a literal read that missed older work may have been the turn this
-    # wake triggered. Later messages need a fresh wake after any such read.
+    # A legacy watermark may come from the turn this wake triggered. Reserve a
+    # fresh wake for later mail even if the earlier inbox response was incomplete.
     if db.execute("SELECT 1 FROM inbox_reads WHERE codex_session_key(chat)=? AND read_at>=? LIMIT 1",
                   (chat, row["created"])).fetchone():
         return None
@@ -564,7 +558,6 @@ def resolve_exact_followers(db, chat, refused_wake, refusal, now):
         "SELECT m.id,s.created,m.read_at,(" + UNCOLLECTED + " AND (c.read_at IS NULL OR c.read_at < s.created)) "
         "AS uncollected FROM message_wakes w JOIN messages m ON m.id=w.message_id "
         "JOIN message_routes mr ON mr.message_id=m.id JOIN wake_signals s ON s.id=w.wake_id "
-        "LEFT JOIN wake_joins j ON j.message_id=m.id LEFT JOIN inbox_reads r ON r.chat=m.recipient "
         "LEFT JOIN codex_inbox_reads c ON c.chat=s.chat "
         "WHERE w.wake_id=? AND w.coalesced=1 AND " + EXACT_ROUTE + " ORDER BY m.created,m.id",
         (refused_wake, chat, chat)).fetchall()
@@ -677,10 +670,9 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
         # could actually see this message with the time it became visible.
         already_seen = db.execute(
             "SELECT m.read_at, m.detail FROM messages m "
-            "LEFT JOIN inbox_reads r ON r.chat=m.recipient "
             "LEFT JOIN codex_inbox_reads c ON c.chat=? WHERE m.id=? "
-            "AND (m.read_at IS NOT NULL OR r.read_at>=? OR c.read_at>=? OR " + INBOX_SELECTED + ")",
-            (chat, message_id, assigned_at, assigned_at)).fetchone()
+            "AND (m.read_at IS NOT NULL OR c.read_at>=? OR " + INBOX_SELECTED + ")",
+            (chat, message_id, assigned_at)).fetchone()
         if already_seen:
             # Acknowledgment also suppresses wake. An unacknowledged match
             # here has inbox selection evidence.

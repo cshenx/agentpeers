@@ -23,6 +23,7 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
         while not release.exists():
             if time.monotonic() >= deadline:
                 raise AssertionError(f"fixture did not release {point} gate")
+
             time.sleep(0.005)
 
     def ownership(ident):
@@ -37,6 +38,8 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
         return {"app": "/Fixture/ChatGPT.app"}
 
     def no_route(*args, **kwargs):
+        if "delivery" in gates:
+            hold("delivery", "releasedelivery")
         raise native.Unavailable("fixture has no live route", code="desktop_ipc_unsupported",
                                  live_delivery_attempted=False)
 
