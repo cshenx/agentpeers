@@ -1,7 +1,10 @@
 """Run one fixture MCP request with gated wakes and no live routes."""
 import importlib
 import json
+import os
 from pathlib import Path
+import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -15,6 +18,7 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
     root = Path.cwd()
     gates = gates.split(",")
     owners = 0
+    run_command = subprocess.run
 
     def hold(point, release):
         (root / f"{message_id}.{point}").touch()
@@ -45,6 +49,12 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
 
     def command(argv, **kwargs):
         ident = chat.split(":", 1)[1]
+        if argv[0] == sys.executable:
+            return run_command(argv, **kwargs)
+        if argv[0] == "/usr/bin/open" and "opening" in gates:
+            hold("opening", "release-opening")
+            if outcome == "kill after launch":
+                os.kill(os.getpid(), signal.SIGKILL)
         with (root / "queue-effects.jsonl").open("a") as effects:
             if argv == ["/fixture/codex", "queue", "--thread", ident, "--message", wake.WAKE_TEXT]:
                 effects.write(json.dumps([message_id, "queue"]) + "\n")
@@ -67,6 +77,38 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
     wake.ownership = ownership
     wake.subprocess.run = command
     run_wake = wake.run_wake
+    if hasattr(wake, "_launch_queue"):
+        launch_queue = wake._launch_queue
+        wait_for_queue = wake._wait_for_queue
+
+        def launch(db, root, ident, argv, env):
+            if "prelaunch" in gates:
+                hold("prelaunch", "release-prelaunch")
+                if outcome == "kill before launch":
+                    os.kill(os.getpid(), signal.SIGKILL)
+            if "real-queue" in gates:
+                return launch_queue(db, root, ident, argv, env)
+            return command(argv)
+
+        def wait(db, ident, deadline):
+            if "waiting" in gates:
+                (root / f"{message_id}.waiting").touch()
+            wait_for_queue(db, ident, deadline)
+
+        if "real-queue" in gates:
+            binary = root / f"{message_id}.codex"
+            if outcome != "missing binary":
+                effect = shlex.quote(json.dumps([message_id, "queue"]))
+                effects = shlex.quote(str(root / "queue-effects.jsonl"))
+                confirmation = shlex.quote(f"Queued message {message_id}")
+                ending = {"unconfirmed queue": "", "queue rejection": "exit 2\n", "queue killed": "kill -KILL $$\n",
+                          "queue error with confirmation": f"printf '%s\\n' {confirmation} >&2\nexit 2\n"}
+                binary.write_text(f"#!/bin/sh\nprintf '%s\\n' {effect} >> {effects}\n"
+                                  + ending.get(outcome, f"printf '%s\\n' {confirmation}\n"))
+                binary.chmod(0o700)
+            wake.queue_binary = lambda: str(binary)
+        wake._launch_queue = launch
+        wake._wait_for_queue = wait
 
     def run(*args, **kwargs):
         result = run_wake(*args, **kwargs)

@@ -53,6 +53,10 @@ def no_route():
                               live_delivery_attempted=False)
 
 
+def fake_launch(db, root, wake, command, env):
+    return codex_wake.subprocess.run(command, capture_output=True, text=True, timeout=20, env=env)
+
+
 class Fake:
     """Stands in for subprocess.run: records argv, answers codex queue and open, refuses anything else."""
 
@@ -89,6 +93,7 @@ class Base(unittest.TestCase):
                         patch.object(native, "receive_route", return_value={"session_id": A, "status": "available"}),
                         patch.object(codex_wake.platform, "system", return_value="Darwin"),
                         patch.object(codex_wake, "queue_binary", return_value="/fixture/codex"),
+                        patch.object(codex_wake, "_launch_queue", side_effect=fake_launch),
                         patch.object(codex_wake, "ownership", return_value={"app": APP})]
         for item in self.patches:
             item.start()
@@ -867,12 +872,12 @@ mcp.serve(actor=sys.argv[2])
                 release_finalizing = root / f"{winner}.release-finalizing1"
                 codex_wake.turn_on(bridge.db, C)
                 exact = workers.submit(self.fixture_send, root, exact_id, alternate,
-                                       gates="1" if named_first else "1,finalizing1")
+                                       gates="1,waiting" if named_first else "1,finalizing1")
                 try:
                     self.wait_for_fixture_owner(root, exact_id, 1, exact)
                     self.assertEqual(self.legacy_mcp(C, "inbox", unread=True), [])
                     named = workers.submit(self.fixture_send, root, named_id, NAME, named=NAME,
-                                           gates="1,finalizing1" if named_first else "1")
+                                           gates="1,finalizing1" if named_first else "1,waiting")
                     self.wait_for_fixture_owner(root, named_id, 1, named)
                     exact_wake, named_wake = (bridge.get(ident)["wake"] for ident in (exact_id, named_id))
                     self.assertEqual((exact_wake["state"], named_wake["state"]), ("queueing", "queueing"))
@@ -892,6 +897,9 @@ mcp.serve(actor=sys.argv[2])
                     if scenario == "handoff after queue":
                         check_name_inbox()
                     release_other.touch()
+                    if reason != codex_wake.COLLECTED:
+                        self.wait_for_fixture_gate(root, other, "waiting", other_job)
+                        release_finalizing.touch()
                     skipped = other_job.result(timeout=10)
                 finally:
                     release_winner.touch()
@@ -921,6 +929,91 @@ mcp.serve(actor=sys.argv[2])
                 self.assertEqual({row["id"] for row in rows if row["read_at"] is None}, {exact_id, named_id})
                 effects = (root / "queue-effects.jsonl").read_text().splitlines()
                 self.assertEqual([json.loads(line) for line in effects], [[winner, "queue"], [winner, "open"]])
+
+    def test_overlapping_current_wakes_wait_for_the_launch_outcome(self):
+        alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
+        cases = (("missing binary", True, "failed"), ("missing binary", False, "failed"),
+                 ("queue rejection", True, "failed"), ("queue killed", True, "uncertain"),
+                 ("queue error with confirmation", True, "uncertain"),
+                 ("kill before launch", True, "failed"), ("unconfirmed queue", True, "uncertain"),
+                 ("kill after launch", True, "queueing"))
+        for outcome, overlap, older_state in cases:
+            with self.subTest(outcome=outcome, overlap=overlap), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 patch.object(self, "bridge", bridge), ThreadPoolExecutor(max_workers=2) as workers:
+                root = Path(directory)
+                older_id, newer_id = str(uuid.uuid4()), str(uuid.uuid4())
+                first, terminal = ("opening", "opening") if outcome == "kill after launch" else ("prelaunch", "prelaunch")
+                if outcome == "unconfirmed queue":
+                    terminal = "finalizing1"
+                codex_wake.turn_on(bridge.db, C)
+                older = workers.submit(self.fixture_send, root, older_id, alternate, outcome=outcome,
+                                       gates=f"1,real-queue,{first},{terminal}")
+                effects_path = root / "queue-effects.jsonl"
+                try:
+                    self.wait_for_fixture_owner(root, older_id, 1, older)
+                    self.assertEqual(self.legacy_mcp(C, "inbox", unread=True), [])
+                    newer = workers.submit(self.fixture_send, root, newer_id, NAME, named=NAME,
+                                           gates="1,waiting,real-queue")
+                    self.wait_for_fixture_owner(root, newer_id, 1, newer)
+                    old_wake, new_wake = (bridge.get(ident)["wake"] for ident in (older_id, newer_id))
+                    self.assertNotEqual(old_wake["id"], new_wake["id"])
+                    (root / f"{older_id}.release1").touch()
+                    self.wait_for_fixture_gate(root, older_id, first, older)
+                    (checked_at, started), = bridge.db.execute(
+                        "SELECT checked_at,started FROM wake_queue_checks JOIN wake_queue_launches USING(wake_id)")
+                    self.assertGreaterEqual(checked_at, new_wake["queued_at"])
+                    self.assertEqual(started, outcome == "kill after launch")
+                    if terminal != first:
+                        (root / f"{older_id}.release-{first}").touch()
+                        self.wait_for_fixture_gate(root, older_id, terminal, older)
+
+                    if overlap:
+                        (root / f"{newer_id}.release1").touch()
+                        self.wait_for_fixture_gate(root, newer_id, "waiting", newer)
+                        self.assertEqual(bridge.get(newer_id)["wake"]["state"], "queueing")
+                        self.assertFalse(newer.done())
+                    (root / f"{older_id}.release-{terminal}").touch()
+                    if outcome.startswith("kill "):
+                        with self.assertRaises(subprocess.CalledProcessError) as exited:
+                            older.result(timeout=10)
+                        self.assertEqual(exited.exception.returncode, -signal.SIGKILL)
+                    else:
+                        self.assertEqual(older.result(timeout=10)["wake"]["state"], older_state)
+                    (root / f"{newer_id}.release1").touch()
+                    newer_receipt = newer.result(timeout=10)
+                finally:
+                    for ident, release in ((older_id, "release1"), (newer_id, "release1"),
+                                           (older_id, f"release-{first}"), (older_id, f"release-{terminal}")):
+                        (root / f"{ident}.{release}").touch()
+
+                old_receipt = bridge.get(older_id)
+                self.assertEqual(old_receipt["wake"]["state"], older_state)
+                if older_state == "failed":
+                    self.assertIs(old_receipt["wake"]["detail"]["queue_attempted"], outcome == "queue rejection")
+                    self.assertEqual(newer_receipt["wake"]["state"], "queued")
+                    expected = [[newer_id, "queue"], [newer_id, "open"]]
+                    if outcome == "queue rejection":
+                        expected.insert(0, [older_id, "queue"])
+                    if outcome == "kill before launch":
+                        # A launcher starting late from the cancelled decision cannot exec the CLI.
+                        command = [str(root / f"{older_id}.codex"), "queue"]
+                        late = run_process([sys.executable, "-I", "-B", str(ROOT / "agentpeers" / "_wake_queue.py"),
+                                            str(root / "messages.sqlite3"), old_wake["id"]],
+                                           input=json.dumps(command), text=True, capture_output=True, timeout=5)
+                        self.assertNotEqual(late.returncode, 0)
+                else:
+                    self.assertEqual(newer_receipt["wake"]["state"], "initial_skipped")
+                    reason = codex_wake.QUEUE_UNRESOLVED if older_state == "queueing" else codex_wake.EARLIER_CHECKED
+                    self.assertEqual(newer_receipt["wake"]["detail"]["reason"], reason)
+                    expected = [[older_id, "queue"]]
+                for ident, address, receipt in ((older_id, alternate, old_receipt), (newer_id, NAME, newer_receipt)):
+                    retry = self.fixture_send(root, ident, address, named=NAME)
+                    self.assertTrue(retry["reused_id"])
+                    self.assertEqual(retry["wake"], receipt["wake"])
+                inbox = self.fixture_mcp(root, C, "inbox", unread=True)
+                self.assertEqual({row["id"] for row in inbox if row["read_at"] is None}, {older_id, newer_id})
+                self.assertEqual([json.loads(line) for line in effects_path.read_text().splitlines()], expected)
 
     def test_legacy_exact_sender_on_either_side_of_named_wake_skip(self):
         replacement = [{"id": OTHER, "runtime": "codex", "name_address": NAME, "surface": "shared-server"}]
@@ -1054,7 +1147,8 @@ mcp.serve(actor=sys.argv[2])
 
     def test_newer_legacy_reservation_only_supersedes_if_it_could_queue(self):
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
-        cases = (("refusal", "refused_uncertain", []), ("pending", "queued", ["queue", "open"]),
+        cases = (("refusal", "refused_uncertain", []), ("pending refusal", "refused_uncertain", []),
+                 ("pending", "queued", ["queue", "open"]),
                  ("queued", "queued", ["queue", "open"]), ("queue timeout", "uncertain", ["queue"]),
                  ("link timeout", "link_failed", ["queue", "open"]),
                  ("link failure", "link_failed", ["queue", "open"]),
@@ -1070,8 +1164,9 @@ mcp.serve(actor=sys.argv[2])
                     codex_wake.turn_on(bridge.db, C)
                     lead_id, newer_id = str(uuid.uuid4()), str(uuid.uuid4())
                     named = phase != "initial"
+                    legacy_pending = outcome in ("pending", "pending refusal")
                     lead = workers.submit(self.fixture_send, root, lead_id, NAME if named else C,
-                                          named=NAME if named else "", gates="1,2" if named else "1")
+                                          named=NAME if named else "", gates="1,2,waiting")
                     release_lead = root / f"{lead_id}.release1"
                     release_followup = root / f"{lead_id}.release2"
                     release_newer = root / f"{newer_id}.release1"
@@ -1094,8 +1189,9 @@ mcp.serve(actor=sys.argv[2])
                         if phase == "before follow-up reservation":
                             self.assertEqual(self.legacy_mcp(C, "acknowledge", id=canonical)["receipt"], "read")
 
-                        if outcome == "pending":
-                            pending = workers.submit(self.fixture_send, root, newer_id, C, legacy=True, gates="1")
+                        if legacy_pending:
+                            pending = workers.submit(self.fixture_send, root, newer_id, C, legacy=True, gates="1",
+                                                     outcome="refusal" if outcome == "pending refusal" else "queued")
                             self.wait_for_fixture_owner(root, newer_id, 1, pending)
                             newer = bridge.get(newer_id)
                             self.assertEqual(newer["wake"]["state"], "queueing")
@@ -1120,12 +1216,16 @@ mcp.serve(actor=sys.argv[2])
 
                         release_followup.touch()
                         release_lead.touch()
+                        if legacy_pending:
+                            self.wait_for_fixture_gate(root, lead_id, "waiting", lead)
+                            self.assertEqual(bridge.get(missed["id"])["wake"]["state"], "queueing")
+                            self.assertFalse((root / "queue-effects.jsonl").exists())
+                            release_newer.touch()
+                            newer = pending.result(timeout=10)
+                            self.assertEqual(newer["wake"]["state"], newer_state)
                         lead_receipt = lead.result(timeout=10)
                         if named:
                             self.assertEqual(lead_receipt["wake"]["state"], "refused_retired")
-                        if outcome == "pending":
-                            release_newer.touch()
-                            self.assertEqual(pending.result(timeout=10)["wake"]["state"], newer_state)
                     finally:
                         for release in (release_lead, release_followup, release_newer):
                             release.touch()
@@ -1134,13 +1234,13 @@ mcp.serve(actor=sys.argv[2])
                     self.assertEqual((receipt["recipient"], receipt["requested_to"], receipt["recipient_name"]),
                                      (alternate, alternate, None))
                     self.assertIsNone(receipt["read_at"])
-                    if outcome == "refusal":
+                    if outcome in ("refusal", "pending refusal"):
                         self.assertEqual(receipt["wake"]["state"], "queued")
                         if named:
                             self.assertNotEqual(receipt["wake"]["id"], lead_receipt["wake"]["id"])
                         expected = [[lead_id, "queue"], [lead_id, "open"]]
                     else:
-                        if phase == "before follow-up reservation" and outcome in ("queued", "queue timeout",
+                        if phase == "before follow-up reservation" and outcome in ("pending", "queued", "queue timeout",
                                                                                  "link timeout"):
                             wake = receipt["wake"]
                             updated = bridge.get(newer_id)["wake"]

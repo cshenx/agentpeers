@@ -19,6 +19,7 @@ import platform
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 import uuid
 
@@ -49,12 +50,15 @@ DISCLOSURE = ("Wake is off unless turned on for a chat. When it is on for a Code
 # Later messages can share a wake while the chat has yet to check its inbox.
 # Past this age a lost wake no longer blocks a new one.
 COALESCE_SECONDS = 3600
+# Bound the wait for ownership checks, queueing and opening the link in another sender.
+QUEUE_OUTCOME_WAIT = 60
 OUTSTANDING = ("queueing", "queued", "uncertain")
 PRE_QUEUE_TERMINAL = ("failed", "refused_owner", "refused_uncertain", "refused_retired", "refused_retirement_unverified")
 INBOX_COLLECTED_BEFORE_RESERVATION = "inbox_collected_before_reservation"
 INBOX_COLLECTED_BEFORE_QUEUE = "inbox_collected_before_queue"
 SUPERSEDED = "a newer wake reservation superseded it"
 EARLIER_CHECKED = "an earlier wake passed its queue checks after this wake was reserved"
+QUEUE_UNRESOLVED = "another wake could already have queued a signal"
 COLLECTED = "an inbox check covered the pending messages before queueing"
 FOLLOWUP_INELIGIBLE = "The follow-up is no longer eligible."
 QUEUED = re.compile(r"Queued message ([0-9a-fA-F-]{36})")
@@ -119,6 +123,8 @@ def setup(db):
     db.execute("""CREATE TABLE IF NOT EXISTS inbox_collections (message_id TEXT PRIMARY KEY) WITHOUT ROWID""")
     db.execute("""CREATE TABLE IF NOT EXISTS wake_joins (message_id TEXT PRIMARY KEY, joined_at REAL NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS wake_queue_checks (wake_id TEXT PRIMARY KEY, checked_at REAL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS wake_queue_launches (
+        wake_id TEXT PRIMARY KEY, sender_pid INTEGER NOT NULL, started INTEGER NOT NULL DEFAULT 0, error TEXT)""")
     # Earlier 0.11.5 builds used a state that 0.11.4 senders cannot coalesce.
     if db.execute("SELECT 1 FROM wake_signals WHERE state='link_uncertain' LIMIT 1").fetchone():
         db.execute("UPDATE wake_signals SET state='uncertain' WHERE state='link_uncertain'")
@@ -450,14 +456,21 @@ def ownership(ident):
     return {"app": app["path"], "rollout_held_by_app": [int(p) for p in holders], "app_processes": owners}
 
 
-def _stopped_before_queue(row):
+def _definitely_failed(row):
     if row["state"] not in PRE_QUEUE_TERMINAL or not row["detail"]:
         return False
     try:
         detail = json.loads(row["detail"])
     except (TypeError, ValueError):
         return False
-    return isinstance(detail, dict) and detail.get("queue_attempted") is False
+    if not isinstance(detail, dict):
+        return False
+    if detail.get("queue_attempted") is False:
+        return True
+    if row["state"] != "failed":
+        return False
+    # Older senders counted a missing executable as an attempt.
+    return detail.get("queue_rejected") is True or str(detail.get("reason", "")).startswith("Codex CLI not found: ")
 
 
 def _reserve_wake(db, chat, now):
@@ -467,7 +480,57 @@ def _reserve_wake(db, chat, now):
     return wake
 
 
-def _pending_wake_ineligibility(db, chat, wake, now, *, retired=()):
+class _WaitForQueue(Exception):
+    pass
+
+
+def _sender_running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # A reused PID is treated conservatively.
+    return True
+
+
+def _queue_conflict(db, candidates, reason, now):
+    """Return a settled suppression reason or the ID of a pending competitor."""
+    pending = None
+    for row in candidates:
+        if row["state"] != "queueing":
+            if not _definitely_failed(row):
+                return reason, None
+            continue
+        if row["error"]:
+            continue
+        if row["sender_pid"] is not None and not _sender_running(row["sender_pid"]):
+            if row["started"]:
+                return QUEUE_UNRESOLVED, None
+            # Cancel the dead sender's decision in the same write transaction
+            # in which a launcher would claim it. A late child cannot execute.
+            db.execute("DELETE FROM wake_queue_launches WHERE wake_id=?", (row["id"],))
+            detail = {"queue_attempted": False, "link_attempted": False, "finished_at": now,
+                      "reason": "the sender exited before launching the Codex CLI"}
+            db.execute("UPDATE wake_signals SET state='failed',detail=? WHERE id=?",
+                       (json.dumps(detail), row["id"]))
+            continue
+        pending = row["id"]
+    return None, pending
+
+
+def _wait_for_queue(db, wake, deadline):
+    # Never hold a write transaction while another sender publishes its outcome.
+    while time.monotonic() < deadline:
+        row = db.execute("SELECT s.state,l.sender_pid,l.error FROM wake_signals s "
+                         "LEFT JOIN wake_queue_launches l ON l.wake_id=s.id WHERE s.id=?", (wake,)).fetchone()
+        if (row is None or row["state"] != "queueing" or row["error"]
+                or (row["sender_pid"] is not None and not _sender_running(row["sender_pid"]))):
+            return
+        time.sleep(0.05)
+
+
+def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), wait=True):
     """Check the work already attached to a reservation in the caller's transaction."""
     if not enabled(db, chat):
         return "wake was turned off before queueing"
@@ -478,28 +541,35 @@ def _pending_wake_ineligibility(db, chat, wake, now, *, retired=()):
         return "the wake reservation is no longer pending"
     if now - current["created"] > COALESCE_SECONDS:
         return "the wake reservation expired"
-    # A current sender can still skip an unchecked reservation. Older senders
-    # do not record queue checks and their pending rows keep the legacy behavior.
-    newer = db.execute(
-        "SELECT s.state,s.detail FROM wake_signals s LEFT JOIN wake_queue_checks q ON q.wake_id=s.id "
-        "WHERE s.chat=? AND (s.created,s.rowid)>(?,?) "
-        "AND (s.state!='queueing' OR q.wake_id IS NULL OR q.checked_at IS NOT NULL)",
-        (chat, current["created"], current["rowid"]))
-    if any(not _stopped_before_queue(row) for row in newer):
-        return SUPERSEDED
+    # A current sender can still skip an unchecked reservation. A legacy
+    # sender does not check again, so its newer reservation can still queue.
+    competing = ("SELECT s.id,s.state,s.detail,l.sender_pid,l.started,l.error FROM wake_signals s "
+                 "LEFT JOIN wake_queue_checks q ON q.wake_id=s.id "
+                 "LEFT JOIN wake_queue_launches l ON l.wake_id=s.id WHERE s.chat=? ")
+    order = (chat, current["created"], current["rowid"])
+    newer = db.execute(competing + "AND (s.created,s.rowid)>(?,?) "
+                       "AND (s.state!='queueing' OR q.wake_id IS NULL OR q.checked_at IS NOT NULL)", order).fetchall()
+    reason, pending_newer = _queue_conflict(db, newer, SUPERSEDED, now)
+    if reason:
+        return reason
     if db.execute("SELECT 1 FROM codex_inbox_reads WHERE chat=? AND read_at>=?",
                   (chat, current["created"])).fetchone():
         return COLLECTED
     only_retired = False
     for (requested_to,) in _uncollected_messages(db, wake):
         if route_key(requested_to) not in retired:
-            # If an older wake passed its checks after this reservation, its
-            # signal also covers the work that was already waiting here.
-            earlier = db.execute(
-                "SELECT 1 FROM wake_signals s JOIN wake_queue_checks q ON q.wake_id=s.id "
-                "WHERE s.chat=? AND (s.created,s.rowid)<(?,?) AND q.checked_at>=? LIMIT 1",
-                (chat, current["created"], current["rowid"], current["created"])).fetchone()
-            return EARLIER_CHECKED if earlier else None
+            # The older signal can cover this work if the queue decision was
+            # made after this reservation. A prelaunch failure cannot cover it.
+            earlier = db.execute(competing + "AND (s.created,s.rowid)<(?,?) AND q.checked_at>=?",
+                                 (*order, current["created"])).fetchall()
+            reason, pending_earlier = _queue_conflict(db, earlier, EARLIER_CHECKED, now)
+            if reason:
+                return reason
+            if pending_earlier or pending_newer:
+                if wait:
+                    raise _WaitForQueue(pending_earlier or pending_newer)
+                return QUEUE_UNRESOLVED
+            return None
         only_retired = True
     if only_retired:
         return "only messages addressed to retired routes remained for this wake"
@@ -508,8 +578,25 @@ def _pending_wake_ineligibility(db, chat, wake, now, *, retired=()):
     return COLLECTED if unread else "no unread messages remained for this wake"
 
 
-def run_wake(chat, *, requested_to, root, before_queue=None, check_initial_eligibility=None):
-    """Check the route and wake eligibility before queueing. Never retry.
+class _QueueLaunchError(OSError):
+    pass
+
+
+def _launch_queue(db, root, wake, command, env):
+    launcher = Path(__file__).with_name("_wake_queue.py").resolve()
+    result = subprocess.run([sys.executable, "-I", "-B", str(launcher), str(root / "messages.sqlite3"), wake],
+                            input=json.dumps(command), capture_output=True, text=True, timeout=20, env=env)
+    if result.returncode:
+        launch = db.execute("SELECT started,error FROM wake_queue_launches WHERE wake_id=?", (wake,)).fetchone()
+        if launch is not None and launch["error"]:
+            raise _QueueLaunchError(launch["error"])
+        if launch is None or not launch["started"]:
+            raise _QueueLaunchError("Could not start the Codex queue launcher")
+    return result
+
+
+def run_wake(chat, *, requested_to, root, queue, check_eligibility):
+    """Check the route and wake eligibility before queueing. Never retry a queue attempt.
 
     Every refusal happens before the queue. Nothing runs between the queue and
     the link: the queued signal is already runnable by whatever holds the chat,
@@ -535,28 +622,33 @@ def run_wake(chat, *, requested_to, root, before_queue=None, check_initial_eligi
     if route_key(requested_to) in retired:
         return "refused_retired", {**detail, "reason": "The destination chat is retired.",
                                    "retired_name_only": True}
-    check_eligibility = before_queue if before_queue is not None else check_initial_eligibility
-    if check_eligibility is not None:
-        try:
-            skipped = check_eligibility(retired, detail)
-        except sqlite3.Error as exc:
-            return "failed", {**detail, "reason": "Could not verify wake eligibility: " + str(exc)}
-        if skipped is not None:
-            return "failed", skipped
+    try:
+        skipped = check_eligibility(retired, detail)
+    except sqlite3.Error as exc:
+        return "failed", {**detail, "reason": "Could not verify wake eligibility: " + str(exc)}
+    if skipped is not None:
+        return "failed", skipped
     detail.update(queue_attempted=True, codex=binary)
     try:
-        result = subprocess.run([binary, "queue", "--thread", ident, "--message", WAKE_TEXT],
-                                capture_output=True, text=True, timeout=20, env=env)
+        result = queue([binary, "queue", "--thread", ident, "--message", WAKE_TEXT], env)
     except FileNotFoundError as exc:
-        return "failed", {**detail, "reason": "Codex CLI not found: " + str(exc)}
+        return "failed", {**detail, "queue_attempted": False, "reason": "Codex CLI not found: " + str(exc)}
+    except _QueueLaunchError as exc:
+        return "failed", {**detail, "queue_attempted": False, "reason": str(exc)}
     except (OSError, subprocess.SubprocessError) as exc:
         return "uncertain", {**detail, "reason": "codex queue outcome unknown: " + str(exc)}
     detail["queue_returned_at"] = time.time()
     output = ((result.stdout or "") + (result.stderr or "")).strip()[:500]
     detail["queue_output"] = output
-    if result.returncode:
-        return "failed", {**detail, "reason": "codex queue exited " + str(result.returncode)}
     found = QUEUED.search(result.stdout or "")
+    if result.returncode:
+        reason = "codex queue exited " + str(result.returncode)
+        found = found or QUEUED.search(result.stderr or "")
+        if found:
+            detail["queued_message"] = found.group(1)
+        if result.returncode < 0 or found:
+            return "uncertain", {**detail, "reason": reason}
+        return "failed", {**detail, "reason": reason, "queue_rejected": True}
     if not found:
         return "uncertain", {**detail, "reason": "codex queue exited 0 without confirming a queued message"}
     detail.update(queued_message=found.group(1), link_attempted=True)
@@ -574,7 +666,7 @@ def run_wake(chat, *, requested_to, root, before_queue=None, check_initial_eligi
     return "queued", detail
 
 
-def resolve_exact_followers(db, chat, refused_wake, refusal, now):
+def resolve_exact_followers(db, chat, refused_wake, refusal, now, *, wait):
     """Resolve exact-ID followers in the transaction that records the name refusal."""
     # A resolved name or pinned named reply keeps the original refusal.
     exact = db.execute(
@@ -587,7 +679,7 @@ def resolve_exact_followers(db, chat, refused_wake, refusal, now):
     if not exact:
         return None
 
-    reason = _pending_wake_ineligibility(db, chat, refused_wake, now)
+    reason = _pending_wake_ineligibility(db, chat, refused_wake, now, wait=wait)
     unseen = [row["id"] for row in exact if row["uncollected"]]
     followup = None
     links = []
@@ -632,10 +724,24 @@ def resolve_exact_followers(db, chat, refused_wake, refusal, now):
 def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
     collected = []
     skipped = None
+    deadline = None
+
+    def can_wait():
+        return deadline is None or time.monotonic() < deadline
+
+    def await_competitor(other):
+        nonlocal deadline
+        if deadline is None:
+            deadline = time.monotonic() + QUEUE_OUTCOME_WAIT
+        try:
+            _wait_for_queue(db, other, deadline)
+        except sqlite3.Error:
+            deadline = time.monotonic()  # Recheck eligibility once without waiting.
 
     def record_outcome(state, detail, now):
         db.execute("UPDATE wake_signals SET state=?,detail=? WHERE id=?",
                    (state, json.dumps({**detail, "finished_at": now}), wake))
+        db.execute("DELETE FROM wake_queue_launches WHERE wake_id=?", (wake,))
         _record_collected_messages(db, collected)
 
     def check_eligibility(retired, detail):
@@ -645,11 +751,12 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
         with db:
             db.execute("BEGIN IMMEDIATE")
             now = time.time()
-            reason = _pending_wake_ineligibility(db, chat, wake, now, retired=retired)
+            reason = _pending_wake_ineligibility(db, chat, wake, now, retired=retired, wait=can_wait())
             collected = _collected_message_ids(db, wake)
             if reason is None:
-                # Publish the queue decision before another wake checks eligibility.
+                # The launcher claims this decision separately before it can exec.
                 db.execute("UPDATE wake_queue_checks SET checked_at=? WHERE wake_id=?", (now, wake))
+                db.execute("INSERT INTO wake_queue_launches(wake_id,sender_pid) VALUES (?,?)", (wake, os.getpid()))
                 return None  # Release the transaction before invoking the queue.
             flag = "followup_skipped" if is_followup else "initial_skipped"
             outcome = {**detail, flag: True, "reason": reason}
@@ -658,26 +765,35 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
         skipped = outcome
         return skipped
 
-    try:
-        state, detail = run_wake(chat, requested_to=requested_to, root=root,
-                                 before_queue=check_eligibility if is_followup else None,
-                                 check_initial_eligibility=None if is_followup else check_eligibility)
-    except Exception as exc:  # Never let a wake failure change the stored message.
-        state, detail = "uncertain", {"reason": "wake outcome unknown: " + str(exc)}
+    while True:
+        try:
+            state, detail = run_wake(chat, requested_to=requested_to, root=root,
+                                     queue=lambda argv, env: _launch_queue(db, root, wake, argv, env),
+                                     check_eligibility=check_eligibility)
+        except _WaitForQueue as other:
+            await_competitor(other.args[0])
+            # Ownership and retirement may have changed while the other sender ran.
+            continue
+        except Exception as exc:  # Never let a wake failure change the stored message.
+            state, detail = "uncertain", {"reason": "wake outcome unknown: " + str(exc)}
+        break
     if skipped is not None:
         return None
     recover_exact = (state == "refused_retired" and detail.get("retired_name_only")
                      and detail["queue_attempted"] is False)
-    with db:
-        if state in ("refused_retired", "refused_retirement_unverified"):
-            db.execute("BEGIN IMMEDIATE")
-            # Retirement refused the wake before eligibility could capture collection.
-            # Capture evidence while every message still points to this reservation.
-            collected = _collected_message_ids(db, wake)
-        now = time.time()
-        followup = resolve_exact_followers(db, chat, wake, detail, now) if recover_exact else None
-        record_outcome(state, detail, now)
-    return followup
+    while True:
+        try:
+            with db:
+                if state in ("refused_retired", "refused_retirement_unverified"):
+                    db.execute("BEGIN IMMEDIATE")
+                    # Capture selection evidence while the messages still point to this wake.
+                    collected = _collected_message_ids(db, wake)
+                now = time.time()
+                followup = resolve_exact_followers(db, chat, wake, detail, now, wait=can_wait()) if recover_exact else None
+                record_outcome(state, detail, now)
+            return followup
+        except _WaitForQueue as other:
+            await_competitor(other.args[0])
 
 
 def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, root, assigned_at):
