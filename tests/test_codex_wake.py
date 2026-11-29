@@ -529,7 +529,7 @@ class WakeOnSend(Base):
         self.assertNotEqual(fourth["wake"]["id"], first["wake"]["id"])
         self.assertFalse(fourth["wake"]["coalesced"])
 
-    def test_coalescing_uses_only_legacy_reads_of_the_stored_spelling(self):
+    def test_coalescing_uses_equivalent_legacy_reads_and_ignores_other_chats(self):
         fake = Fake()
         identifier = uuid.UUID(IDENT)
         with patch.object(codex_wake.time, "time", return_value=100):
@@ -537,8 +537,7 @@ class WakeOnSend(Base):
         # Older clients store the literal actor in the shared inbox_reads table.
         with self.bridge.db:
             self.bridge.db.executemany("INSERT INTO inbox_reads VALUES (?,?)", [
-                (C, 90), ("codex:" + identifier.hex.upper(), 102),
-                (OTHER, 101), ("claude:" + IDENT, 102),
+                (C, 90), (OTHER, 101), ("claude:" + IDENT, 102),
             ])
         with patch.object(codex_wake.time, "time", return_value=103):
             shared = self.send(fake, "two")
@@ -546,7 +545,7 @@ class WakeOnSend(Base):
         self.assertEqual(shared["wake"]["id"], first["wake"]["id"])
 
         with self.bridge.db:
-            self.bridge.db.execute("UPDATE inbox_reads SET read_at=? WHERE chat=?", (104, C))
+            self.bridge.db.execute("INSERT INTO inbox_reads VALUES (?,?)", ("codex:" + identifier.hex.upper(), 104))
         with patch.object(codex_wake.time, "time", return_value=105):
             fresh = self.send(fake, "three")
         self.assertIsNone(self.bridge.get(first["id"])["read_at"])
@@ -852,7 +851,48 @@ mcp.serve(actor=sys.argv[2])
                             seen = C if unseen == alternate else alternate
                             self.assertEqual(bridge.get(messages[seen])["wake"]["id"], sent["wake"]["id"])
 
-    def test_legacy_read_before_a_follower_is_addressed_does_not_end_an_uncertain_wake(self):
+    def test_newer_refusal_before_queue_preserves_pending_uncollected_work(self):
+        alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
+        for phase in ("initial", "before follow-up reservation", "follow-up"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as root, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": root}), Bridge() as bridge, \
+                 patch.object(self, "bridge", bridge):
+                codex_wake.turn_on(bridge.db, C)
+                fake, pending = Fake(), []
+
+                def refuse_newer():
+                    inbox = self.legacy_mcp(C, "inbox", unread=True)
+                    self.assertNotIn(pending[0], {row["id"] for row in inbox})
+                    refusal = codex_wake.NotWoken("refused_uncertain", "fixture ownership refusal")
+                    with Bridge() as other, patch.object(codex_wake, "ownership", side_effect=refusal):
+                        newer = other.send(A, C, "newer reservation", "test only", expects="ack")
+                        self.assertNotEqual(newer["wake"]["id"], other.get(pending[0])["wake"]["id"])
+                    self.assertEqual(newer["wake"]["state"], "refused_uncertain")
+                    self.assertFalse(newer["wake"]["detail"]["queue_attempted"])
+                    self.assertEqual(fake.calls, [])
+
+                def initial(ident):
+                    pending.append(self.send(fake, "alternate address", to=alternate)["id"])
+                    self.assertEqual(bridge.get(pending[0])["wake"]["id"], bridge.get(ident)["wake"]["id"])
+                    refuse_newer()
+
+                def named():
+                    pending.append(self.send(fake, "alternate exact address", to=alternate)["id"])
+                    self.set_retirement_registry([{"retired": NAME, "replacement": None}])
+                    if phase == "before follow-up reservation":
+                        refuse_newer()
+
+                if phase == "initial":
+                    self.send_with_pending_initial_wake(fake, initial)
+                else:
+                    sent = self.send_with_pending_named_wake(
+                        fake, named, during_followup=refuse_newer if phase == "follow-up" else None)
+                    self.assertEqual(sent["wake"]["state"], "refused_retired")
+                    self.assertNotEqual(bridge.get(pending[0])["wake"]["id"], sent["wake"]["id"])
+                self.assertEqual(bridge.get(pending[0])["wake"]["state"], "queued")
+                self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+
+    def test_legacy_read_before_assignment_closes_an_uncertain_wake_to_later_mail(self):
         codex_wake.turn_on(self.bridge.db, C)
         fake = Fake(queue_error=subprocess.TimeoutExpired(self.queue_argv(), 20))
         first = self.send(fake, "first")
@@ -880,16 +920,68 @@ mcp.serve(actor=sys.argv[2])
             finally:
                 resume.set()
             follower = pending.result(timeout=10)
-        self.assertEqual(follower["wake"]["id"], first["wake"]["id"])
-        self.assertTrue(follower["wake"]["coalesced"])
-        self.assertEqual([row["id"] for row in self.legacy_mcp(C, "inbox", unread=True)], [first["id"]])
+        self.assertNotEqual(follower["wake"]["id"], first["wake"]["id"])
+        self.assertFalse(follower["wake"]["coalesced"])
 
         later = self.send(fake, "also shares the uncertain wake", to=alternate)
-        self.assertEqual((later["wake"]["id"], later["wake"]["state"]), (first["wake"]["id"], "uncertain"))
-        self.assertEqual(fake.calls, [self.queue_argv()])
+        self.assertEqual((later["wake"]["id"], later["wake"]["state"]), (follower["wake"]["id"], "uncertain"))
+        self.assertEqual(fake.calls, [self.queue_argv()] * 2)
         self.assertEqual([row["id"] for row in self.legacy_mcp(alternate, "inbox", unread=True)],
                          [later["id"], follower["id"]])
         self.assertIsNone(codex_wake.outstanding(self.bridge.db, C, time.time()))
+
+    def test_partial_legacy_read_closes_completed_wake_to_later_mail(self):
+        alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
+        for outcome in ("queued", "uncertain", "link_uncertain"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as root, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": root}), Bridge() as bridge, \
+                 patch.object(self, "bridge", bridge):
+                codex_wake.turn_on(bridge.db, C)
+                fake = Fake(queue_error=subprocess.TimeoutExpired(self.queue_argv(), 20) if outcome == "uncertain" else None,
+                            open_error=subprocess.TimeoutExpired(self.open_argv(), 10) if outcome == "link_uncertain" else None)
+                first = self.send(fake, "literal address")
+                missed = self.send(fake, "alternate address", to=alternate)
+                self.assertEqual(missed["wake"]["id"], first["wake"]["id"])
+                self.assertEqual(first["wake"]["state"], outcome)
+                self.assertEqual([row["id"] for row in self.legacy_mcp(C, "inbox", unread=True)], [first["id"]])
+                self.assertIsNone(bridge.get(missed["id"])["read_at"])
+
+                fresh = Fake()
+                later = self.send(fresh, "after partial read")
+                self.assertNotEqual(later["wake"]["id"], first["wake"]["id"])
+                self.assertFalse(later["wake"]["coalesced"])
+                self.assertEqual(fresh.calls, [self.queue_argv(), self.open_argv()])
+
+    def test_read_between_assignment_and_reservation_only_suppresses_collected_message(self):
+        alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
+        for scope in ("current", "legacy literal", "legacy alternate"):
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as root, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": root}), Bridge() as bridge, \
+                 patch.object(self, "bridge", bridge):
+                codex_wake.turn_on(bridge.db, C)
+                fake = Fake()
+
+                def collect(_target, envelope, **kwargs):
+                    self.assertEqual(bridge.get(envelope["id"])["recipient"], alternate)
+                    if scope == "current":
+                        rows = bridge.inbox(C, unread=True)
+                    else:
+                        actor = alternate if scope == "legacy literal" else C
+                        rows = self.legacy_mcp(actor, "inbox", unread=True)
+                    self.assertEqual([row["id"] for row in rows], [] if scope == "legacy alternate" else [envelope["id"]])
+                    self.assertEqual(bridge.db.execute("SELECT count(*) FROM wake_signals").fetchone()[0], 0)
+                    raise no_route()
+
+                with patch.object(native, "send_codex", side_effect=collect):
+                    sent = self.send(fake, to=alternate)
+                self.assertIsNone(sent["read_at"])
+                if scope == "legacy alternate":
+                    self.assertEqual(sent["wake"]["state"], "queued")
+                else:
+                    self.assertIsNone(sent["wake"])
+                    self.assertEqual(fake.calls, [])
+                    self.assertEqual(self.send(fake, "later", to=alternate)["wake"]["state"], "queued")
+                self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
 
     def test_shared_wake_in_both_directions_with_queue_and_link_timeouts(self):
         old_native, old_wake = self.legacy.native, self.legacy.codex_wake
@@ -1746,7 +1838,9 @@ class Concurrency(Base):
         self.assertTrue(reads)
         links = self.bridge.db.execute("SELECT w.message_id,w.coalesced,s.created FROM message_wakes w "
                                        "JOIN wake_signals s ON s.id=w.wake_id").fetchall()
-        self.assertEqual(len(links), 24)
+        saved_ids = {row[0] for row in self.bridge.db.execute("SELECT id FROM messages")}
+        self.assertEqual(len(saved_ids), 24)
+        self.assertLessEqual(saved_ids - {row[0] for row in links}, set().union(*(ids for _, ids in reads)))
         self.assertTrue(any(row[1] for row in links) and not all(row[1] for row in links))
         # A message joined an earlier wake only if every inbox read recorded after that wake saw it.
         for message_id, coalesced, created in links:

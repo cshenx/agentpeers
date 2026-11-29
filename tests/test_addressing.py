@@ -217,7 +217,7 @@ class NamedJourney(unittest.TestCase):
         with patch('agentpeers.core.codex_wake.after_unavailable') as wake:
             reply = dispatch('reply', {'id': request['id'], 'message': 'done'}, actor=A)
             wake.assert_called_once_with(ANY, reply['id'], C, 'none', request['id'],
-                                         requested_to='builder', root=self.bridge.root)
+                                         requested_to='builder', root=self.bridge.root, assigned_at=ANY)
 
         submit.assert_called_once()
         target, envelope = submit.call_args.args

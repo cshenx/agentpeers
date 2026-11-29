@@ -264,34 +264,21 @@ def _uncollected_messages(db, wake, *, exact_chat=None):
 
 
 def outstanding(db, chat, now):
-    """The newest wake that a message saved for this chat can share, or None.
-
-    A wake stops covering new messages after an all-equivalent inbox read,
-    once every associated message is collected or acknowledged, or after
-    COALESCE_SECONDS. A failed wake or a failed app link never covers them.
-    """
-    row = _latest_wake(db, chat)
-    return row if row is not None and _outstanding_ineligibility(db, chat, row, now) is None else None
-
-
-def _latest_wake(db, chat):
-    return db.execute("SELECT * FROM wake_signals WHERE chat=? ORDER BY created DESC LIMIT 1", (chat,)).fetchone()
-
-
-def _outstanding_ineligibility(db, chat, row, now):
-    if now - row["created"] > COALESCE_SECONDS:
-        return "the wake reservation expired"
+    """Return the newest wake if a new message can share it."""
+    row = db.execute("SELECT * FROM wake_signals WHERE chat=? ORDER BY created DESC, rowid DESC LIMIT 1",
+                     (chat,)).fetchone()
+    if row is None or now - row["created"] > COALESCE_SECONDS:
+        return None
     if row["state"] not in OUTSTANDING:
         detail = json.loads(row["detail"]) if row["detail"] else {}
         if wake_outcome(row["state"], detail) != "link_uncertain":
-            return "the wake reservation is no longer active"
-    if db.execute("SELECT 1 FROM codex_inbox_reads WHERE chat=? AND read_at>=?", (chat, row["created"])).fetchone():
-        return "the recipient collected its inbox before queueing"
-    if _uncollected_messages(db, row["id"]).fetchone():
+            return None
+    # Even a literal read that missed older work may have been the turn this
+    # wake triggered. Later messages need a fresh wake after any such read.
+    if db.execute("SELECT 1 FROM inbox_reads WHERE codex_session_key(chat)=? AND read_at>=? LIMIT 1",
+                  (chat, row["created"])).fetchone():
         return None
-    unread = db.execute("SELECT 1 FROM message_wakes w JOIN messages m ON m.id=w.message_id "
-                        "WHERE w.wake_id=? AND m.read_at IS NULL LIMIT 1", (row["id"],)).fetchone()
-    return "the recipient collected its inbox before queueing" if unread else "no unread messages remained for this wake"
+    return row if _uncollected_messages(db, row["id"]).fetchone() else None
 
 
 def queue_binary():
@@ -435,19 +422,38 @@ def ownership(ident):
     return {"app": app["path"], "rollout_held_by_app": [int(p) for p in holders], "app_processes": owners}
 
 
+def _pending_wake_ineligibility(db, chat, wake, now):
+    """Check the work already attached to a reservation in the caller's transaction."""
+    if not enabled(db, chat):
+        return "wake was turned off before queueing"
+    current = db.execute("SELECT rowid,created,state FROM wake_signals WHERE chat=? AND id=?", (chat, wake)).fetchone()
+    if current is None:
+        return "the wake reservation no longer exists"
+    if current["state"] != "queueing":
+        return "the wake reservation is no longer pending"
+    if now - current["created"] > COALESCE_SECONDS:
+        return "the wake reservation expired"
+    newer = db.execute("SELECT state,detail FROM wake_signals WHERE chat=? AND (created,rowid)>(?,?)",
+                       (chat, current["created"], current["rowid"]))
+    for row in newer:
+        # A finished attempt can supersede this one only if it may have queued.
+        # Missing evidence stays conservative, including uncertain outcomes.
+        if row["state"] in OUTSTANDING or json.loads(row["detail"] or "{}").get("queue_attempted") is not False:
+            return "a newer wake reservation superseded it"
+    if db.execute("SELECT 1 FROM codex_inbox_reads WHERE chat=? AND read_at>=?",
+                  (chat, current["created"])).fetchone():
+        return "the recipient collected its inbox before queueing"
+    if _uncollected_messages(db, wake).fetchone():
+        return None
+    unread = db.execute("SELECT 1 FROM message_wakes w JOIN messages m ON m.id=w.message_id "
+                        "WHERE w.wake_id=? AND m.read_at IS NULL LIMIT 1", (wake,)).fetchone()
+    return "the recipient collected its inbox before queueing" if unread else "no unread messages remained for this wake"
+
+
 def _initial_wake_ineligibility(db, chat, wake):
     with db:
         db.execute("BEGIN")  # Release the read snapshot before running Codex.
-        if not enabled(db, chat):
-            return "wake was turned off before queueing"
-        current = _latest_wake(db, chat)
-        if current is None:
-            return "the wake reservation no longer exists"
-        if current["id"] != wake:
-            return "a newer wake reservation superseded it"
-        if current["state"] != "queueing":
-            return "the wake reservation is no longer pending"
-        return _outstanding_ineligibility(db, chat, current, time.time())
+        return _pending_wake_ineligibility(db, chat, wake, time.time())
 
 
 def run_wake(chat, *, requested_to, root, before_queue=None, check_initial_eligibility=None):
@@ -518,15 +524,9 @@ def run_wake(chat, *, requested_to, root, before_queue=None, check_initial_eligi
     return "queued", detail
 
 
-def reservation_eligible(db, chat, wake, now):
-    """Check a pending wake against the current mailbox and opt-in in one transaction."""
-    current = outstanding(db, chat, now)
-    return current is not None and current["id"] == wake and current["state"] == "queueing" and enabled(db, chat)
-
-
 def reserve_exact_followup(db, chat, refused_wake, now):
     """Inside the refusal transaction, move eligible exact-ID sends to one new wake."""
-    if not reservation_eligible(db, chat, refused_wake, now):
+    if _pending_wake_ineligibility(db, chat, refused_wake, now) is not None:
         return None
     exact = _uncollected_messages(db, refused_wake, exact_chat=chat).fetchall()
     if not exact:
@@ -543,7 +543,7 @@ def complete_wake(db, wake, chat, *, requested_to, root, recheck_eligibility=Fal
         # Release the mailbox snapshot before calling the external queue.
         with db:
             db.execute("BEGIN")
-            return reservation_eligible(db, chat, wake, time.time())
+            return _pending_wake_ineligibility(db, chat, wake, time.time()) is None
 
     try:
         state, detail = run_wake(chat, requested_to=requested_to, root=root,
@@ -563,7 +563,7 @@ def complete_wake(db, wake, chat, *, requested_to, root, recheck_eligibility=Fal
     return followup
 
 
-def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, root):
+def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, root, assigned_at):
     """Called after a send to a codex: chat stored the message with no live route."""
     if not enabled(db, chat):
         return None
@@ -573,6 +573,14 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
         return None
     with db:
         db.execute("BEGIN IMMEDIATE")  # Concurrent senders and inbox reads see each other.
+        # A message ID predates mailbox assignment. Compare the read that
+        # could actually see this message with the time it became visible.
+        collected = db.execute("SELECT 1 FROM messages m LEFT JOIN inbox_reads r ON r.chat=m.recipient "
+                               "LEFT JOIN codex_inbox_reads c ON c.chat=? WHERE m.id=? "
+                               "AND (m.read_at IS NOT NULL OR r.read_at>=? OR c.read_at>=?)",
+                               (chat, message_id, assigned_at, assigned_at)).fetchone()
+        if collected:
+            return None
         now = time.time()
         current = outstanding(db, chat, now)
         if current is not None:

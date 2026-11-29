@@ -485,8 +485,9 @@ class Bridge:
                 self.db.execute("UPDATE messages SET recipient=?,status='unavailable',detail=? WHERE id=?",
                                 (mailbox_recipient, json.dumps(detail), ident))
                 self.db.execute("UPDATE message_routes SET sender_name=? WHERE message_id=?", (sender_name, ident))
+                assigned_at = time.time()
             codex_wake.after_unavailable(self.db, ident, recipient, expects, reply_to,
-                                         requested_to=requested_to, root=self.root)
+                                         requested_to=requested_to, root=self.root, assigned_at=assigned_at)
             return self.get(ident)
         if by_name:
             self.remember(r for r in rows if r["id"] in (sender, recipient))
@@ -543,6 +544,7 @@ class Bridge:
                             (sender_name, requested_to if by_name else None, ident))
             if target is not None:
                 self.db.execute("INSERT INTO message_return_routes VALUES (?,?)", (ident, json.dumps(route)))
+            assigned_at = time.time()
         if target is not None:
             receipt = self.get(ident)
             envelope = {"kind": "peer-message", "id": ident, "from": sender, "to": recipient,
@@ -580,7 +582,7 @@ class Bridge:
         if status == "unavailable" and recipient.startswith("codex:") and not detail.get("retirement_refused"):
             # Stored first, as without wake. Then at most one wake signal, never retried.
             codex_wake.after_unavailable(self.db, ident, recipient, expects, reply_to,
-                                         requested_to=requested_to, root=self.root)
+                                         requested_to=requested_to, root=self.root, assigned_at=assigned_at)
         return self.get(ident)
 
     def ask_dispatcher(self, assignment_id, actor, question):
