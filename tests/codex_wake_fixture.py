@@ -36,6 +36,25 @@ def main(source, package, actor, message_id, named, outcome, gates):
     scan_ownership = wake.ownership
     listed = {}
 
+    if "assignment-commit" in gates:
+        bridge_init = mcp.Bridge.__init__
+
+        def init_with_assignment_gate(self, *args, **kwargs):
+            bridge_init(self, *args, **kwargs)
+            assigning = False
+
+            def trace(statement):
+                nonlocal assigning
+                if statement.startswith("UPDATE messages SET recipient="):
+                    assigning = True
+                elif statement == "COMMIT" and assigning:
+                    assigning = False
+                    hold(root, message_id, "assignment-commit", "release-assignment-commit")
+
+            self.db.set_trace_callback(trace)
+
+        mcp.Bridge.__init__ = init_with_assignment_gate
+
     def ownership(ident):
         nonlocal owners
         assert ident == chat.split(":", 1)[1], ident
@@ -69,6 +88,10 @@ def main(source, package, actor, message_id, named, outcome, gates):
                 if point in gates:
                     argv = [*argv[:3], __file__, "--launcher", point, message_id, *argv[3:]]
                     break
+            if "queue-return" in gates:
+                result = run_command(argv, **kwargs)
+                hold(root, message_id, "queue-return", "release-queue-return")
+                return result
         if "scan-queue" in gates:
             if argv[0] == "/usr/sbin/lsof":
                 return subprocess.CompletedProcess(argv, 1, "", "")

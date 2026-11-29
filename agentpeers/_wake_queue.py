@@ -85,6 +85,7 @@ def claim(path, wake, locks):
         if not locks.enter_context(pre_exec_lock(path, rowid, create=True)):
             db.execute("UPDATE wake_queue_launches SET error=? WHERE wake_id=?", (LOCK_UNAVAILABLE, wake))
             return 1
+        db.execute("INSERT INTO wake_queue_processes VALUES (?,?)", (wake, os.getpid()))
         db.execute("UPDATE wake_queue_launches SET started=1 WHERE wake_id=?", (wake,))
     return 0
 

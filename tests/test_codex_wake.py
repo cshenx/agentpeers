@@ -1022,6 +1022,60 @@ class WakeOnSend(Base):
 
 
 class LaunchOverlap(Base):
+    def test_late_assignment_gets_a_wake_after_collection_exit_or_open_transaction(self):
+        cases = (("collected", "queue-child,opening", "delivery"),
+                 ("reaped", "before-enqueue,queue-child,queue-return,opening", "delivery"),
+                 ("uncommitted", "before-enqueue,queue-child,opening", "assignment-commit,delivery"))
+        for boundary, earlier_gates, later_gates in cases:
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 ThreadPoolExecutor(max_workers=2) as workers:
+                root = Path(directory)
+                older_id, newer_id = str(uuid.uuid4()), str(uuid.uuid4())
+                release_queue = root / f"{older_id}.release-queue-child"
+                release_return = root / f"{older_id}.release-queue-return"
+                release_open = root / f"{older_id}.release-opening"
+                release_commit = root / f"{newer_id}.release-assignment-commit"
+                release_delivery = root / f"{newer_id}.releasedelivery"
+                codex_wake.turn_on(bridge.db, C)
+                older = workers.submit(self.fixture_send, root, older_id, C, outcome="link failure",
+                                       gates=f"real-queue,{earlier_gates}")
+                try:
+                    self.wait_for_fixture_gate(root, older_id, "queue-child", older)
+                    if boundary == "reaped":
+                        release_queue.touch()
+                        self.wait_for_fixture_gate(root, older_id, "queue-return", older)
+                    inbox = self.fixture_mcp(root, C, "inbox", unread=True)
+                    self.assertEqual([row["id"] for row in inbox], [older_id])
+                    if boundary == "collected":
+                        self.fixture_mcp(root, C, "acknowledge", id=older_id)
+
+                    newer = workers.submit(self.fixture_send, root, newer_id, C, gates=f"real-queue,{later_gates}")
+                    if boundary == "uncommitted":
+                        self.wait_for_fixture_gate(root, newer_id, "assignment-commit", newer)
+                        self.assertIsNone(bridge.get(newer_id)["recipient"])
+                        release_queue.touch()
+                        self.wait_for_fixture_gate(root, older_id, "opening", older)
+                        self.assertIsNone(bridge.get(newer_id)["recipient"])
+                        release_commit.touch()
+                    self.wait_for_fixture_gate(root, newer_id, "delivery", newer)
+                    self.assertEqual(bridge.get(newer_id)["recipient"], C)
+                    release_queue.touch()
+                    release_return.touch()
+                    release_open.touch()
+                    self.assertEqual(older.result(timeout=10)["wake"]["state"], "link_failed")
+                    release_delivery.touch()
+                    result = newer.result(timeout=10)
+                finally:
+                    for gate in (release_queue, release_return, release_open, release_commit, release_delivery):
+                        gate.touch()
+
+                self.assertEqual(result["wake"]["state"], "queued", result["wake"])
+                self.assertIsNone(result["read_at"])
+                effects = [json.loads(line) for line in (root / "queue-effects.jsonl").read_text().splitlines()]
+                self.assertEqual(effects, [[older_id, "queue"], [older_id, "open"],
+                                           [newer_id, "queue"], [newer_id, "open"]])
+
     def test_native_route_delays_reservation_past_earlier_queue_return(self):
         cases = (("queued", "before return", "initial_skipped"),
                  ("queued", "after return", "queued"),
