@@ -273,7 +273,7 @@ class Bridge:
                 **result}
 
     def inbox(self, actor, unread=False, *, write_response=None):
-        """Return inbox rows, or write and flush them through write_response before commit."""
+        """Return inbox rows, or record their selection after write_response flushes them."""
         if not isinstance(unread, bool):
             raise ValueError("unread must be true or false")
         key = codex_session_key(actor)
@@ -290,30 +290,31 @@ class Bridge:
         select = ("SELECT m.id,m.created FROM messages m LEFT JOIN message_routes r ON r.message_id=m.id "
                   "WHERE m.recipient<>'' AND (codex_session_key(m.recipient)=? OR r.recipient_name=?)")
         # Select all unread messages and, for a full inbox, the 100 newest
-        # messages as well. Keep selection and output in one write transaction
-        # so a concurrent send cannot join a wake using an older snapshot and
-        # a failed write or process death before commit leaves no wake evidence.
-        response_written = False
-        try:
-            with self.db:
-                self.db.execute("BEGIN IMMEDIATE")
-                chosen = {row[0]: row[1] for row in self.db.execute(
-                    select + " AND m.read_at IS NULL", (key, owned))}
-                if not unread:
-                    chosen.update((row[0], row[1]) for row in self.db.execute(
-                        select + " ORDER BY m.created DESC LIMIT 100", (key, owned)))
-                ordered = sorted(chosen, key=lambda ident: chosen[ident], reverse=True)
-                rows = [{"authority": AUTHORITY, **self.get(ident)} for ident in ordered]
-                codex_wake.record_inbox_selection(self.db, key, chosen)
-                if write_response is not None:
-                    write_response(rows)
-                    response_written = True
-        except sqlite3.Error as exc:
-            if not response_written:
-                raise
-            # The response is already on stdout. A lost wake optimization
-            # must not turn that response into an error or a second reply.
-            logging.getLogger(__name__).warning("Could not record inbox output for wake: %s", exc)
+        # messages as well. End sharing of earlier wakes in the same transaction
+        # so mail arriving after this snapshot can have its own wake.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            chosen = {row[0]: row[1] for row in self.db.execute(
+                select + " AND m.read_at IS NULL", (key, owned))}
+            if not unread:
+                chosen.update((row[0], row[1]) for row in self.db.execute(
+                    select + " ORDER BY m.created DESC LIMIT 100", (key, owned)))
+            ordered = sorted(chosen, key=lambda ident: chosen[ident], reverse=True)
+            rows = [{"authority": AUTHORITY, **self.get(ident)} for ident in ordered]
+            selected_at = time.time()
+            codex_wake.close_wake_sharing(self.db, key, selected_at)
+            if write_response is None:
+                codex_wake.record_inbox_selection(self.db, key, chosen, selected_at)
+
+        if write_response is not None:
+            write_response(rows)
+            try:
+                with self.db:
+                    codex_wake.record_inbox_selection(self.db, key, chosen, selected_at)
+            except sqlite3.Error as exc:
+                # The response is already on stdout. A lost wake optimization
+                # must not turn that response into an error or a second reply.
+                logging.getLogger(__name__).warning("Could not record inbox output for wake: %s", exc)
         return rows
 
     def can_receive(self, row, actor, resolved_names=None):

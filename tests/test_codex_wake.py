@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import sqlite3
@@ -2603,12 +2604,13 @@ class Concurrency(Base):
 
 
 class Inbox(Base):
-    def assert_inbox_evidence(self, ident, actor, recorded):
+    def assert_inbox_evidence(self, ident, actor, recorded, *, sharing_closed=True):
         with Bridge() as observer:
-            for table, value in (("inbox_collections", ident), ("inbox_reads", actor),
-                                 ("codex_inbox_reads", actor)):
+            for table, value, present in (("inbox_collections", ident, recorded),
+                                          ("inbox_reads", actor, sharing_closed),
+                                          ("codex_inbox_reads", actor, recorded)):
                 self.assertEqual([row[0] for row in observer.db.execute(f"SELECT * FROM {table}")],
-                                 [value] if recorded else [], table)
+                                 [value] if present else [], table)
 
     def run_with_closed_stdout(self, command, **kwargs):
         reader, writer = os.pipe()
@@ -2636,15 +2638,11 @@ get, dumps, write_line = Bridge.get, json.dumps, mcp.write_stdout_line
 read_lock = None
 
 def get_row(self, ident, **kwargs):
-    global read_lock
     if phase == "row error":
         raise sqlite3.OperationalError("fixture inbox row query failed")
     if phase == "death during render":
         os.kill(os.getpid(), signal.SIGKILL)
     if phase == "commit locked":
-        read_lock = sqlite3.connect(self.root / "messages.sqlite3", timeout=0)
-        read_lock.execute("BEGIN")
-        read_lock.execute("SELECT id FROM messages").fetchall()
         self.db.execute("PRAGMA busy_timeout=0")
     return get(self, ident, **kwargs)
 
@@ -2655,9 +2653,14 @@ def encode(value, **kwargs):
     return dumps(value, **kwargs)
 
 def write(line):
+    global read_lock
     if phase == "death before write":
         os.kill(os.getpid(), signal.SIGKILL)
     write_line(line)
+    if phase == "commit locked":
+        read_lock = sqlite3.connect("messages.sqlite3", timeout=0)
+        read_lock.execute("BEGIN")
+        read_lock.execute("SELECT id FROM messages").fetchall()
     if phase == "death after flush":
         os.kill(os.getpid(), signal.SIGKILL)
 
@@ -2714,7 +2717,8 @@ finally:
                                 self.assertEqual([row["id"] for row in rows], [ident])
                         if phase == "commit locked":
                             self.assertIn("Could not record inbox output for wake: database is locked", proc.stderr)
-                    self.assert_inbox_evidence(ident, OTHER, recorded)
+                    self.assert_inbox_evidence(ident, OTHER, recorded,
+                                               sharing_closed=phase not in ("row error", "death during render"))
 
                 sent = self.send_with_pending_named_wake(fake, check_reader)
                 self.assertIsNone(sent["read_at"])
@@ -2729,7 +2733,7 @@ finally:
                     else:
                         self.assertNotIn(INBOX_SELECTION, sent[field])
 
-    def test_cli_inbox_serialization_error_rolls_back_selection(self):
+    def test_cli_inbox_serialization_error_leaves_selection_unrecorded(self):
         from agentpeers import cli
 
         ident = self.send(Fake(), "fixture inbox with Unicode ⛅")["id"]
@@ -2748,8 +2752,7 @@ finally:
             self.assertEqual(failed.exception.code, 1)
             self.assertEqual(out.getvalue(), "")
             self.assertEqual(json.loads(err.getvalue()), {"error": "fixture inbox encoding failed"})
-            self.assertIsNone(self.bridge.db.execute("SELECT 1 FROM inbox_collections").fetchone())
-            self.assertIsNone(self.bridge.db.execute("SELECT 1 FROM inbox_reads").fetchone())
+            self.assert_inbox_evidence(ident, C, False)
             cli.main()
 
         row, = json.loads(out.getvalue())
@@ -2807,6 +2810,65 @@ finally:
                 self.assertIsNone(sent["read_at"])
                 self.assertEqual(sent["wake"]["state"], "initial_skipped" if recorded else "queued")
                 self.assertEqual(fake.calls, [] if recorded else [self.queue_argv(), self.open_argv()])
+
+    def test_stalled_mcp_stdout_allows_writes_without_covering_late_mail(self):
+        codex_wake.turn_on(self.bridge.db, C)
+        fake = Fake()
+        first = self.send(fake)
+        snapshot_ids = {first["id"]}
+        for _ in range(10):
+            snapshot_ids.add(self.send(fake, "x" * 30_000, expects="none")["id"])
+        other = self.send(fake, to=OTHER, expects="none")
+
+        child = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from agentpeers import mcp, native
+native.claude_sessions = native.codex_sessions = lambda: []
+mcp.serve(actor=sys.argv[2])
+"""
+        command = [sys.executable, "-I", "-B", "-c", child, str(ROOT), C]
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "inbox", "arguments": {"unread": True}}}
+        with tempfile.TemporaryFile() as stdin:
+            stdin.write((json.dumps(request) + "\n").encode())
+            stdin.seek(0)
+            with subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  env={"AGENTPEERS_HOME": str(self.bridge.root)}, cwd=self.bridge.root) as proc:
+                try:
+                    self.assertTrue(select.select([proc.stdout], [], [], 5)[0], "inbox never began writing")
+                    sent = self.send(fake, to=OTHER, expects="none")
+                    acked = self.bridge.ack(other["id"], OTHER)
+                    self.assertEqual(self.bridge.get(sent["id"])["recipient"], OTHER)
+                    self.assertEqual(acked["delivery"], "read")
+                    self.assertIsNotNone(self.bridge.get(other["id"])["read_at"])
+
+                    def drain_inbox(late_id):
+                        self.assertIsNone(proc.poll(), "inbox must still be blocked on its full pipe")
+                        self.assert_inbox_evidence(first["id"], C, False)
+                        pending = self.bridge.get(late_id)
+                        self.assertNotEqual(pending["wake"]["id"], first["wake"]["id"])
+                        self.assertFalse(pending["wake"]["coalesced"])
+                        output, stderr = proc.communicate(timeout=10)
+                        self.assertEqual(proc.returncode, 0, stderr)
+                        result = json.loads(output)["result"]
+                        self.assertFalse(result.get("isError"), result)
+                        rows = json.loads(result["content"][0]["text"])
+                        self.assertEqual({row["id"] for row in rows}, snapshot_ids)
+                        self.assertTrue(all(row["read_at"] is None for row in rows))
+                        selected = self.bridge.db.execute("SELECT message_id FROM inbox_collections")
+                        self.assertEqual({row[0] for row in selected}, snapshot_ids)
+
+                    late_wake = Fake()
+                    late = self.send_with_pending_initial_wake(late_wake, drain_inbox)
+                    self.assertEqual(late["wake"]["state"], "queued")
+                    self.assertEqual(late_wake.calls, [self.queue_argv(), self.open_argv()])
+                    self.assertIsNone(late["read_at"])
+                    self.assertNotIn(INBOX_SELECTION, late["delivery_note"])
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate(timeout=5)
 
     def test_selection_and_watermarks_roll_back_together(self):
         from sqlite3 import IntegrityError

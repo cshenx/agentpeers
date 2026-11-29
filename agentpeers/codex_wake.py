@@ -221,16 +221,20 @@ def annotate(sessions):
     return sessions
 
 
-def record_inbox_selection(db, chat, message_ids):
-    """Stage inbox wake evidence in the caller's write transaction."""
-    now = time.time()
-    # Keep the shared watermark for old senders. A 0.11.4 reader commits it
-    # before preparing its response, so it cannot establish selection.
+def close_wake_sharing(db, chat, selected_at):
+    """Close earlier wakes to later mail, including for 0.11.4 senders."""
+    # A 0.11.4 reader also writes this before preparing its response. It only
+    # ends sharing, so pending wakes stay eligible and receipts claim no selection.
     db.execute("INSERT INTO inbox_reads VALUES (?,?) ON CONFLICT(chat) DO UPDATE SET read_at=excluded.read_at",
-               (chat, now))
+               (chat, selected_at))
+
+
+def record_inbox_selection(db, chat, message_ids, selected_at):
+    """Stage selection evidence for the response at its original snapshot time."""
     if chat.startswith("codex:"):
-        db.execute("INSERT INTO codex_inbox_reads VALUES (?,?) ON CONFLICT(chat) DO UPDATE SET read_at=excluded.read_at",
-                   (chat, now))
+        # An older snapshot can finish writing after a newer one.
+        db.execute("INSERT INTO codex_inbox_reads VALUES (?,?) ON CONFLICT(chat) "
+                   "DO UPDATE SET read_at=max(read_at,excluded.read_at)", (chat, selected_at))
     db.executemany("INSERT OR IGNORE INTO inbox_collections VALUES (?)", ((ident,) for ident in message_ids))
 
 
