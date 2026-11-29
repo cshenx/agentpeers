@@ -1135,6 +1135,74 @@ mcp.serve(actor=sys.argv[2])
                 self.assertEqual({row["id"] for row in inbox}, {older_id, newer_id})
                 self.assertTrue(all(row["read_at"] is None and row["authority"] == AUTHORITY for row in inbox))
 
+    def test_untracked_legacy_competitor_has_a_short_wait_and_no_replacement(self):
+        alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
+        cases = (("kill at ownership", "owner1", "queueing"), ("kill after launch", "opening", "queueing"),
+                 ("queued", "owner1", "queued"), ("refusal", "owner1", "refused_uncertain"))
+        for outcome, gate, legacy_state in cases:
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 ThreadPoolExecutor(max_workers=2) as workers:
+                root = Path(directory)
+                current_id, legacy_id, later_id = (str(uuid.uuid4()) for _ in range(3))
+                release_current = root / f"{current_id}.release1"
+                release_legacy = root / f"{legacy_id}.{'release1' if gate == 'owner1' else 'release-opening'}"
+                effects = root / "queue-effects.jsonl"
+                codex_wake.turn_on(bridge.db, C)
+                current = workers.submit(self.fixture_send, root, current_id, alternate,
+                                         gates="1,waiting,real-queue")
+                try:
+                    self.wait_for_fixture_owner(root, current_id, 1, current)
+                    self.assertEqual(self.fixture_mcp(root, C, "inbox", legacy=True, unread=True), [])
+                    legacy = workers.submit(self.fixture_send, root, legacy_id, C, legacy=True,
+                                            outcome=outcome, gates="real-queue," + ("1" if gate == "owner1" else gate))
+                    self.wait_for_fixture_gate(root, legacy_id, gate, legacy)
+                    legacy_wake = bridge.get(legacy_id)["wake"]
+                    self.assertEqual(legacy_wake["state"], "queueing")
+                    self.assertNotEqual(legacy_wake["id"], bridge.get(current_id)["wake"]["id"])
+                    if outcome.startswith("kill "):
+                        release_legacy.touch()
+                        with self.assertRaises(subprocess.CalledProcessError) as exited:
+                            legacy.result(timeout=5)
+                        self.assertEqual(exited.exception.returncode, -signal.SIGKILL)
+
+                    release_current.touch()
+                    self.wait_for_fixture_gate(root, current_id, "waiting", current)
+                    saved = current.result(timeout=5)
+                    self.assertEqual(saved["wake"]["state"], "initial_skipped")
+                    self.assertIs(saved["wake"]["detail"]["queue_attempted"], False)
+                    self.assertIs(saved["wake"]["detail"]["link_attempted"], False)
+                    self.assertEqual(saved["receipt"], "saved unread; no separate wake queued because "
+                                     "another wake without launch tracking may already have queued a signal")
+                    self.assertEqual(bridge.get(legacy_id)["wake"], legacy_wake)
+                    expected = [[legacy_id, "queue"]] if gate == "opening" else []
+                    self.assertEqual([json.loads(line) for line in effects.read_text().splitlines()]
+                                     if effects.exists() else [], expected)
+                finally:
+                    release_current.touch()
+                    release_legacy.touch()
+
+                if not outcome.startswith("kill "):
+                    self.assertEqual(legacy.result(timeout=5)["wake"]["state"], legacy_state)
+                if outcome == "queued":
+                    expected = [[legacy_id, "queue"], [legacy_id, "open"]]
+                retry = self.fixture_send(root, current_id, alternate, gates="real-queue")
+                self.assertTrue(retry["reused_id"])
+                self.assertEqual(retry["wake"], saved["wake"])
+                later = self.fixture_send(root, later_id, C, gates="real-queue")
+                if outcome == "refusal":
+                    self.assertEqual(later["wake"]["state"], "queued")
+                    self.assertFalse(later["wake"]["coalesced"])
+                    expected = [[later_id, "queue"], [later_id, "open"]]
+                else:
+                    self.assertTrue(later["wake"]["coalesced"])
+                    self.assertEqual((later["wake"]["id"], later["wake"]["state"]), (legacy_wake["id"], legacy_state))
+                self.assertEqual([json.loads(line) for line in effects.read_text().splitlines()]
+                                 if effects.exists() else [], expected)
+                inbox = self.fixture_mcp(root, C, "inbox", unread=True)
+                self.assertEqual({row["id"] for row in inbox if row["read_at"] is None},
+                                 {current_id, legacy_id, later_id})
+
     def test_later_send_recovers_a_dead_sender_only_with_prelaunch_evidence(self):
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
         cases = (("kill at ownership", "owner1", False, True),

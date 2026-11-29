@@ -53,6 +53,8 @@ DISCLOSURE = ("Wake is off unless turned on for a chat. When it is on for a Code
 COALESCE_SECONDS = 3600
 # Bound the wait for ownership checks, queueing and opening the link in another sender.
 QUEUE_OUTCOME_WAIT = 60
+# 0.11.4 has no sender or launch claim to distinguish progress from abandonment.
+UNTRACKED_QUEUE_OUTCOME_WAIT = 2
 OUTSTANDING = ("queueing", "queued", "uncertain")
 PRE_QUEUE_TERMINAL = ("failed", "refused_owner", "refused_uncertain", "refused_retired", "refused_retirement_unverified")
 INBOX_COLLECTED_BEFORE_RESERVATION = "inbox_collected_before_reservation"
@@ -60,6 +62,7 @@ INBOX_COLLECTED_BEFORE_QUEUE = "inbox_collected_before_queue"
 SUPERSEDED = "a newer wake reservation superseded it"
 EARLIER_CHECKED = "an earlier wake passed its queue checks after this wake was reserved"
 QUEUE_UNRESOLVED = "another wake could already have queued a signal"
+UNTRACKED_QUEUE_UNRESOLVED = "another wake without launch tracking may already have queued a signal"
 COLLECTED = "an inbox check covered the pending messages before queueing"
 FOLLOWUP_INELIGIBLE = "The follow-up is no longer eligible."
 QUEUED = re.compile(r"Queued message ([0-9a-fA-F-]{36})")
@@ -490,7 +493,9 @@ def _reserve_wake(db, chat, now):
 
 
 class _WaitForQueue(Exception):
-    pass
+    def __init__(self, wake, untracked):
+        self.wake = wake
+        self.untracked = untracked
 
 
 def _sender_running(pid):
@@ -520,7 +525,7 @@ def _cancel_unclaimed_wake(db, wake, now):
 
 
 def _queue_conflict(db, candidates, reason, now):
-    """Return a settled suppression reason or the ID of a pending competitor."""
+    """Return a settled suppression reason or a pending competitor."""
     pending = None
     for row in candidates:
         if row["state"] != "queueing":
@@ -534,7 +539,7 @@ def _queue_conflict(db, candidates, reason, now):
                 return QUEUE_UNRESOLVED, None
             _cancel_unclaimed_wake(db, row["id"], now)
             continue
-        pending = row["id"]
+        pending = row
     return None, pending
 
 
@@ -574,7 +579,7 @@ def _queue_during_ownership_check(db, chat, since, rechecked):
     return None
 
 
-def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), wait=True):
+def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), can_wait):
     """Check the work already attached to a reservation in the caller's transaction."""
     if not enabled(db, chat):
         return WAKE_DISABLED
@@ -609,10 +614,12 @@ def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), wait=True):
             reason, pending_earlier = _queue_conflict(db, earlier, EARLIER_CHECKED, now)
             if reason:
                 return reason
-            if pending_earlier or pending_newer:
-                if wait:
-                    raise _WaitForQueue(pending_earlier or pending_newer)
-                return QUEUE_UNRESOLVED
+            pending = pending_earlier or pending_newer
+            if pending is not None:
+                untracked = pending["sender_pid"] is None
+                if can_wait(untracked):
+                    raise _WaitForQueue(pending["id"], untracked)
+                return UNTRACKED_QUEUE_UNRESOLVED if untracked else QUEUE_UNRESOLVED
             return None
         only_retired = True
     if only_retired:
@@ -726,7 +733,7 @@ def run_wake(chat, *, requested_to, root, queue, check_eligibility):
     return "queued", detail
 
 
-def resolve_exact_followers(db, chat, refused_wake, refusal, now, *, wait):
+def resolve_exact_followers(db, chat, refused_wake, refusal, now, *, can_wait):
     """Resolve exact-ID followers in the transaction that records the name refusal."""
     # A resolved name or pinned named reply keeps the original refusal.
     exact = db.execute(
@@ -739,7 +746,7 @@ def resolve_exact_followers(db, chat, refused_wake, refusal, now, *, wait):
     if not exact:
         return None
 
-    reason = _pending_wake_ineligibility(db, chat, refused_wake, now, wait=wait)
+    reason = _pending_wake_ineligibility(db, chat, refused_wake, now, can_wait=can_wait)
     unseen = [row["id"] for row in exact if row["uncollected"]]
     followup = None
     links = []
@@ -785,17 +792,24 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
     collected = []
     skipped = None
     deadline = None
+    untracked_deadline = None
     skip_flag = "followup_skipped" if is_followup else "initial_skipped"
 
-    def can_wait():
-        return deadline is None or time.monotonic() < deadline
+    def can_wait(untracked=False):
+        now = time.monotonic()
+        return ((deadline is None or now < deadline)
+                and (not untracked or untracked_deadline is None or now < untracked_deadline))
 
-    def await_competitor(other):
-        nonlocal deadline
+    def await_competitor(other, untracked=False):
+        nonlocal deadline, untracked_deadline
+        now = time.monotonic()
         if deadline is None:
-            deadline = time.monotonic() + QUEUE_OUTCOME_WAIT
+            deadline = now + QUEUE_OUTCOME_WAIT
+        if untracked and untracked_deadline is None:
+            untracked_deadline = now + UNTRACKED_QUEUE_OUTCOME_WAIT
+        until = min(deadline, untracked_deadline) if untracked else deadline
         try:
-            _wait_for_queue(db, other, deadline)
+            _wait_for_queue(db, other, until)
         except sqlite3.Error:
             deadline = time.monotonic()  # Recheck eligibility once without waiting.
 
@@ -812,7 +826,7 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
         with db:
             db.execute("BEGIN IMMEDIATE")
             now = time.time()
-            reason = _pending_wake_ineligibility(db, chat, wake, now, retired=retired, wait=can_wait())
+            reason = _pending_wake_ineligibility(db, chat, wake, now, retired=retired, can_wait=can_wait)
             collected = _collected_message_ids(db, wake)
             if reason is None:
                 # Publish the decision so the launcher can claim it before exec.
@@ -835,7 +849,7 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
             # The launcher did not claim the wake. Refresh ownership and retirement too.
             continue
         except _WaitForQueue as other:
-            await_competitor(other.args[0])
+            await_competitor(other.wake, other.untracked)
             # Ownership and retirement may have changed while the other sender ran.
             continue
         except Exception as exc:  # Never let a wake failure change the stored message.
@@ -864,11 +878,11 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
                     # Capture selection evidence while the messages still point to this wake.
                     collected = _collected_message_ids(db, wake)
                 now = time.time()
-                followup = resolve_exact_followers(db, chat, wake, detail, now, wait=can_wait()) if recover_exact else None
+                followup = resolve_exact_followers(db, chat, wake, detail, now, can_wait=can_wait) if recover_exact else None
                 record_outcome(state, detail, now)
             return followup
         except _WaitForQueue as other:
-            await_competitor(other.args[0])
+            await_competitor(other.wake, other.untracked)
 
 
 def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, root, assigned_at):
@@ -938,12 +952,13 @@ def receipt(db, message_id, read_at, *, requested_to, recipient):
         detail.update(followup_skipped=True,
                       reason="the shared wake used a retired name and no exact-ID wake was associated with this message")
     receipt_text = RECEIPTS.get(state, "saved unread")
-    if state == "initial_skipped":
-        reason = LEGACY_INITIAL_SKIP_REASONS.get(detail["reason"], detail["reason"])
-        receipt_text = "saved unread; not woken: " + reason
-    elif state == "skipped":
+    if state in ("initial_skipped", "skipped"):
         reason = detail.get("reason", FOLLOWUP_INELIGIBLE)
-        if reason != FOLLOWUP_INELIGIBLE:
+        if state == "initial_skipped":
+            reason = LEGACY_INITIAL_SKIP_REASONS.get(reason, reason)
+        if reason == UNTRACKED_QUEUE_UNRESOLVED:
+            receipt_text = "saved unread; no separate wake queued because " + reason
+        elif state == "initial_skipped" or reason != FOLLOWUP_INELIGIBLE:
             receipt_text = "saved unread; not woken: " + reason
     wake = {"id": row["id"], "chat": row["chat"], "state": state, "queued_at": row["created"],
             "coalesced": bool(row["coalesced"]), "detail": detail,
