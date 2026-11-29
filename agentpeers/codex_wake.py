@@ -420,7 +420,7 @@ class NotWoken(Exception):
 
 
 def process(pid):
-    """(parent pid, executable path) of a live process, or None when it cannot be read."""
+    """(parent PID, ps command name) of a live process, or None when unreadable."""
     try:
         result = subprocess.run(["/bin/ps", "-o", "ppid=,comm=", "-p", str(pid)],
                                 capture_output=True, text=True, timeout=5)
@@ -460,16 +460,25 @@ def rollout(ident):
     return found[0]
 
 
-def is_sender_shell(pid, ancestry, processes):
+def is_sender_process(pid, ancestry, processes):
     parent, command = processes[pid]
     if pid not in ancestry and (parent not in ancestry or command != processes[parent][1]):
         return False
     info = process(pid)
-    if not info or info[0] != parent or info[1] not in {"/bin/sh", "/bin/bash", "/bin/zsh"}:
+    if not info or info[0] != parent:
         return False
-    # A shell can fork a subshell that inherits its command, alongside the sender.
-    # For that case, verify the wrapper's parent link and the shared executable too.
-    return pid in ancestry or process(parent) == (processes[parent][0], info[1])
+    if info[1] in {"/bin/sh", "/bin/bash", "/bin/zsh"}:
+        # A shell can fork a subshell that inherits its command, alongside the sender.
+        # For that case, verify the wrapper's parent link and the shared executable too.
+        return pid in ancestry or process(parent) == (processes[parent][0], info[1])
+    if pid not in ancestry or Path(info[1]).name != "claude":
+        return False
+    # On macOS ps can report the launcher's argv[0] as comm. Require the
+    # native session registration as well as the process name and ancestry.
+    try:
+        return any(session["pid"] == pid for session in native.claude_sessions())
+    except native.Unavailable:
+        return False
 
 
 def ownership(ident):
@@ -477,12 +486,12 @@ def ownership(ident):
 
     Two independent views: processes holding the chat's rollout file (lsof),
     and processes naming the chat on their command line (a terminal resume).
-    The sender, verified ancestor shells and their verified forked copies can name
-    the chat without claiming it. Every file holder and other naming process must
-    belong to the desktop app. Once a signal is queued, any process that has the
-    chat loaded may run it. Codex
-    offers no lock an outside tool can hold, so a process can start and load
-    the chat between this check and the queue call. The receipt records both times.
+    The sender, verified ancestor shells and their verified forked copies, and
+    registered Claude ancestors can name the chat without claiming it. Every file
+    holder and other naming process must belong to the desktop app. Once a signal
+    is queued, any process that has the chat loaded may run it. Codex offers no
+    lock an outside tool can hold, so a process can load the chat between this
+    check and the queue call. The receipt records both times.
     """
     app = native.codex_desktop_app()
     if not app:
@@ -532,7 +541,7 @@ def ownership(ident):
         if not pid.isdigit():
             raise NotWoken("refused_uncertain", "unreadable process id " + repr(pid))
         candidate = int(pid)
-        if pid not in holders and (candidate == sender or is_sender_shell(candidate, ancestry, processes)):
+        if pid not in holders and (candidate == sender or is_sender_process(candidate, ancestry, processes)):
             continue
         # The argv identifies a possible AgentPeers queue, not its reservation.
         # Use it only to decide whether to wait and run a fresh ownership scan.

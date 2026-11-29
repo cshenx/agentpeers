@@ -3099,6 +3099,84 @@ class Ownership(Base):
         self.assertEqual(message["wake"]["state"], "queued", message["wake"])
         self.assertEqual(calls, [self.queue_argv(), self.open_argv()])
 
+    def claude_sender(self):
+        self.sender_with_forked_shell()
+        self.listing[-2] = "90 1 /fixture/claude --name wake-probe-" + IDENT
+        self.table[90] = (1, "/fixture/claude")
+        native.claude_sessions.return_value = [{"pid": 90, "id": A}]
+
+    def test_registered_claude_ancestor_naming_the_chat_can_queue_a_wake(self):
+        self.claude_sender()
+        self.holders = ["300"]
+        message, calls = self.send_with_process_checks()
+        self.assertEqual(message["wake"]["state"], "queued", message["wake"])
+        self.assertEqual(message["wake"]["detail"]["owner"]["rollout_held_by_app"], [300])
+        self.assertEqual(calls, [self.queue_argv(), self.open_argv()])
+
+    def test_registered_claude_ancestor_that_holds_the_rollout_stops_the_wake(self):
+        self.claude_sender()
+        self.holders = ["90"]
+        message, calls = self.send_with_process_checks()
+        self.assertEqual(message["wake"]["state"], "refused_owner", message["wake"])
+        self.assertIn("process 90 (/fixture/claude)", message["wake"]["detail"]["reason"])
+        self.assertEqual(calls, [])
+
+    def test_naming_claude_ancestor_requires_registration_and_matching_parent(self):
+        self.claude_sender()
+        with patch.object(native, "claude_sessions", return_value=[]):
+            self.refused("refused_owner", "process 90 (/fixture/claude)")
+        with patch.object(native, "claude_sessions", side_effect=native.Unavailable("registry unreadable")):
+            self.refused("refused_owner", "process 90 (/fixture/claude)")
+        with patch.dict(self.table, {90: (2, "/fixture/claude")}):
+            self.refused("refused_owner", "process 90 (/fixture/claude)")
+        with patch.dict(self.table, {90: (1, "/fixture/codex")}):
+            self.refused("refused_owner", "process 90 (/fixture/codex)")
+
+    def test_another_registered_claude_naming_the_chat_is_refused(self):
+        self.claude_sender()
+        self.listing.append("91 1 /fixture/claude --name wake-probe-" + IDENT)
+        self.table[91] = (1, "/fixture/claude")
+        native.claude_sessions.return_value.append({"pid": 91, "id": "claude:" + str(uuid.uuid4())})
+        self.refused("refused_owner", "process 91 (/fixture/claude)")
+
+    @unittest.skipUnless(sys.platform == "darwin", "uses macOS ps and lsof")
+    def test_macos_claude_launcher_argv_and_rollout_handle(self):
+        # Model a launcher using exec -a to keep the Claude path in ps, with no Claude invocation.
+        probe = """
+import os, sys
+from pathlib import Path
+from unittest.mock import patch
+from agentpeers import codex_wake, native
+
+path, ident = sys.argv[1:]
+with patch.object(codex_wake, 'rollout', return_value=Path(path)), \\
+     patch.object(native, 'codex_desktop_app', return_value={'path': '/fixture/ChatGPT.app'}), \\
+     patch.object(native, 'claude_sessions', return_value=[{'pid': os.getppid()}]):
+    try:
+        codex_wake.ownership(ident)
+    except codex_wake.NotWoken as exc:
+        print(exc.state, exc)
+    else:
+        print('allowed')
+"""
+        launcher = """
+import os, subprocess, sys
+
+python, probe, path, ident = sys.argv[1:]
+print(os.getpid(), flush=True)
+argv = [python, '-c', probe, path, ident]
+subprocess.run(argv, check=True)
+with open(path):
+    subprocess.run(argv, check=True)
+"""
+        result = run_process(["/bin/bash", "-c", 'exec -a /fixture/claude "$@"', "launcher",
+                              sys.executable, "-c", launcher, sys.executable, probe, str(self.rollout), IDENT],
+                             cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pid, allowed, refused = result.stdout.splitlines()
+        self.assertEqual(allowed, "allowed")
+        self.assertIn(f"refused_owner process {pid} (/fixture/claude)", refused)
+
     def test_forked_sender_shell_with_inherited_command_can_queue_a_wake(self):
         self.sender_with_forked_shell()
         self.holders = ["300"]
