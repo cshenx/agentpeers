@@ -573,7 +573,6 @@ def resolve_exact_followers(db, chat, refused_wake, refusal, now):
     if not exact:
         return None
 
-    _record_collected_messages(db, _collected_message_ids(db, refused_wake))
     reason = _pending_wake_ineligibility(db, chat, refused_wake, now)
     unseen = [row["id"] for row in exact if row["uncollected"]]
     followup = None
@@ -637,8 +636,11 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
     recover_exact = (state == "refused_retired" and detail.get("retired_name_only")
                      and detail["queue_attempted"] is False)
     with db:
-        if recover_exact:
+        if state in ("refused_retired", "refused_retirement_unverified"):
             db.execute("BEGIN IMMEDIATE")
+            # Retirement refused the wake before eligibility could capture collection.
+            # Capture evidence while every message still points to this reservation.
+            collected = _collected_message_ids(db, wake)
         now = time.time()
         followup = resolve_exact_followers(db, chat, wake, detail, now) if recover_exact else None
         db.execute("UPDATE wake_signals SET state=?,detail=? WHERE id=?",

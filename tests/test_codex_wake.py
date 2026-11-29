@@ -1960,6 +1960,59 @@ class Concurrency(Base):
                 selected = bridge.db.execute("SELECT message_id FROM inbox_collections")
                 self.assertEqual({row[0] for row in selected}, {sent["id"], own["id"]})
 
+    def test_retirement_preserves_handoff_collection_in_sender_notes(self):
+        replacement = {"id": OTHER, "runtime": "codex", "name_address": NAME, "surface": "shared-server"}
+        cases = (
+            ("name only", [{"retired": NAME, "replacement": None}], True, False, "refused_retired"),
+            ("name with exact work", [{"retired": NAME, "replacement": None}], True, True, "refused_retired"),
+            ("chat", [{"retired": C, "replacement": None}], True, False, "refused_retired"),
+            ("unverified roster", {}, True, False, "refused_retirement_unverified"),
+            ("no collection", [{"retired": NAME, "replacement": None}], False, False, "refused_retired"),
+        )
+        for case, roster, collect, exact_follower, state in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": root}), Bridge() as bridge, \
+                 patch.object(self, "bridge", bridge):
+                codex_wake.turn_on(bridge.db, C)
+                fake, followers = Fake(), []
+
+                def collect_and_retire():
+                    named = bridge.db.execute("SELECT message_id,wake_id FROM message_wakes").fetchone()
+                    if exact_follower:
+                        follower = self.send(fake, "exact work for the former holder")
+                        self.assertTrue(follower["wake"]["coalesced"])
+                        self.assertEqual(follower["wake"]["id"], named["wake_id"])
+                        followers.append(follower["id"])
+                    if collect:
+                        with patch.object(native, "codex_sessions", return_value=[replacement]), Bridge() as reader:
+                            self.assertEqual([row["id"] for row in reader.inbox(OTHER, unread=True)],
+                                             [named["message_id"]])
+                    self.set_retirement_registry(roster)
+
+                sent = self.send_with_pending_named_wake(fake, collect_and_retire)
+                self.assertEqual(sent["wake"]["state"], state)
+                self.assertFalse(sent["wake"]["detail"]["queue_attempted"])
+                self.assertFalse(sent["wake"]["detail"]["link_attempted"])
+                self.assertIsNone(sent["read_at"])
+                retry = self.send(fake, "first named send", to=NAME, ident=sent["id"])
+                self.assertTrue(retry["reused_id"])
+                for receipt in (sent, bridge.get(sent["id"]), retry):
+                    self.assertEqual(receipt["wake"], sent["wake"])
+                    for field in ("delivery_note", "destination_note"):
+                        if collect:
+                            self.assertIn("collected the message from its AgentPeers inbox", receipt[field])
+                            self.assertIn("Acknowledgment is still pending.", receipt[field])
+                            self.assertNotIn("to collect", receipt[field])
+                            self.assertNotIn("can collect", receipt[field])
+                        else:
+                            self.assertNotIn("collected the message", receipt[field])
+                if exact_follower:
+                    follower = bridge.get(followers[0])
+                    self.assertNotEqual(follower["wake"]["id"], sent["wake"]["id"])
+                    self.assertEqual(follower["wake"]["state"], "queued")
+                    self.assertNotIn("collected the message", follower["delivery_note"])
+                self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()] if exact_follower else [])
+
     def test_initial_wake_stops_after_acknowledgment(self):
         def acknowledge(message_id):
             self.assertIsNotNone(self.bridge.ack(message_id, C)["read_at"])
