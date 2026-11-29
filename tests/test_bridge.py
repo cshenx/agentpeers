@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from agentpeers.core import Bridge, resolve_actor
+from agentpeers.core import Bridge, MAX_ACKNOWLEDGMENTS, resolve_actor
 from agentpeers import native
 from agentpeers.mcp import serve, dispatch
 
@@ -89,13 +89,35 @@ class BridgeJourney(unittest.TestCase):
             foreign = self.bridge.send(A, C, "other mailbox", SCOPE)["id"]
         self.assertEqual({row["id"] for row in self.bridge.inbox(A, unread=True)}, {first, second, omitted})
 
-        for ids in ([first, foreign], [first, str(uuid.uuid4())], [first, first], [], [first, 5], [first] * 101):
-            with self.subTest(ids=ids), self.assertRaises(ValueError):
-                dispatch("acknowledge_many", {"ids": ids}, A)
+        def call_batch(ids):
+            request = {"id": 1, "method": "tools/call", "params": {
+                "name": "acknowledge_many", "arguments": {"ids": ids}}}
+            output = io.StringIO()
+            with patch("sys.stdin", io.StringIO(json.dumps(request) + "\n")), patch("sys.stdout", output):
+                serve(A)
+            return json.loads(output.getvalue())["result"]
+
+        for ids in ([first, foreign], [first, str(uuid.uuid4())]):
+            with self.subTest(ids=ids):
+                self.assertTrue(call_batch(ids)["isError"])
         self.assertIsNone(self.bridge.get(first)["read_at"])
         self.assertIsNone(self.bridge.get(foreign)["read_at"])
 
-        receipts = dispatch("acknowledge_many", {"ids": [second, first]}, A)
+        self.bridge.db.execute("""CREATE TRIGGER fail_second_receipt BEFORE UPDATE OF read_by ON message_routes
+            WHEN OLD.message_id IN (SELECT id FROM messages WHERE body = 'second')
+            BEGIN SELECT RAISE(ABORT, 'fixture receipt failure'); END""")
+        failed = call_batch([first, second])
+        self.assertTrue(failed["isError"])
+        self.assertIn("fixture receipt failure", failed["content"][0]["text"])
+        for ident in (first, second):
+            row = self.bridge.get(ident)
+            self.assertIsNone(row["read_at"])
+            self.assertIsNone(row["read_by"])
+        self.bridge.db.execute("DROP TRIGGER fail_second_receipt")
+
+        result = call_batch([second, first])
+        self.assertFalse(result.get("isError", False))
+        receipts = json.loads(result["content"][0]["text"])
         self.assertEqual([receipt["id"] for receipt in receipts], [second, first])
         for receipt in receipts:
             self.assertEqual(set(receipt), {"id", "read_at", "read_by"})
@@ -103,7 +125,7 @@ class BridgeJourney(unittest.TestCase):
             self.assertEqual((status["delivery"], status["transport_status"]), ("read", "submitted"))
             self.assertEqual(receipt["read_at"], status["read_at"])
             self.assertEqual(receipt["read_by"], A)
-        self.assertEqual(dispatch("acknowledge_many", {"ids": [second, first]}, A), receipts)
+        self.assertEqual(json.loads(call_batch([second, first])["content"][0]["text"]), receipts)
         self.assertEqual([row["id"] for row in self.bridge.inbox(A, unread=True)], [omitted])
 
     def test_codex_uuid_spellings_share_one_mailbox_without_rewriting_rows(self):
@@ -356,6 +378,37 @@ class NativeContracts(unittest.TestCase):
         self.assertIn("No message created or submitted", error)
         self.assertEqual(pong, {"jsonrpc": "2.0", "id": 2, "result": {}})
         bridge.assert_not_called()
+
+    def test_mcp_malformed_acknowledgment_batches_never_open_mailbox(self):
+        cases = {"empty": [], "duplicate": ["first", "first"], "non-string": ["first", {}],
+                 "empty-string": ["first", ""],
+                 "oversize": [str(i) for i in range(MAX_ACKNOWLEDGMENTS + 1)]}
+        requests = [{"id": case, "method": "tools/call", "params": {
+            "name": "acknowledge_many", "arguments": {"ids": ids}}} for case, ids in cases.items()]
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="pb-") as home, \
+             patch.dict(os.environ, {"AGENTPEERS_HOME": home}), \
+             patch("sys.stdin", io.StringIO("\n".join(map(json.dumps, requests)))), patch("sys.stdout", output), \
+             patch("agentpeers.mcp.Bridge", wraps=Bridge) as bridge, \
+             patch("agentpeers.mcp.resolve_actor", wraps=resolve_actor) as actor:
+            serve(A)
+            self.assertEqual(list(Path(home).iterdir()), [])
+        bridge.assert_not_called()
+        actor.assert_not_called()
+
+        responses = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([response["id"] for response in responses], list(cases))
+        for response in responses:
+            with self.subTest(case=response["id"]):
+                result = response["result"]
+                self.assertTrue(result["isError"])
+                failure = result["structuredContent"]
+                self.assertEqual(failure["code"], "invalid_arguments")
+                self.assertEqual(failure["stage"], "validation")
+                self.assertEqual(failure["fields"], ["ids"])
+                self.assertFalse(failure["message_created"])
+                self.assertFalse(failure["submission_attempted"])
+                self.assertEqual(json.loads(result["content"][0]["text"]), failure)
 
     def test_oversized_mcp_request_does_not_kill_server(self):
         output = io.StringIO()

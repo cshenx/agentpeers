@@ -25,6 +25,13 @@ def state_dir():
     return connection().mailbox_home
 
 
+def validate_acknowledgment_ids(ids):
+    if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_ACKNOWLEDGMENTS:
+        raise ValueError(f"ids must contain 1–{MAX_ACKNOWLEDGMENTS} message IDs")
+    if any(not isinstance(ident, str) or not ident for ident in ids) or len(set(ids)) != len(ids):
+        raise ValueError("ids must contain distinct, non-empty message IDs")
+
+
 class Bridge:
     def __enter__(self):
         return self
@@ -295,10 +302,7 @@ class Bridge:
         return {"authority": AUTHORITY, **self.get(ident)}
 
     def ack_many(self, ids, actor):
-        if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_ACKNOWLEDGMENTS:
-            raise ValueError(f"ids must contain 1–{MAX_ACKNOWLEDGMENTS} message IDs")
-        if any(not isinstance(ident, str) or not ident for ident in ids) or len(set(ids)) != len(ids):
-            raise ValueError("ids must contain distinct, non-empty message IDs")
+        validate_acknowledgment_ids(ids)
         self._acknowledge(ids, actor)
         receipts = []
         for ident in ids:

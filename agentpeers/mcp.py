@@ -5,7 +5,7 @@ import uuid
 
 from . import native
 from . import __version__
-from .core import Bridge, MAX_ACKNOWLEDGMENTS, resolve_actor
+from .core import Bridge, MAX_ACKNOWLEDGMENTS, resolve_actor, validate_acknowledgment_ids
 from .addressing import codex_session_key, validate_destination
 # Native plugin managers may remove an old cache while its MCP process lives.
 # Load owned modules at startup so later setup calls never import deleted files.
@@ -122,6 +122,11 @@ def validate_arguments(name, args):
             raise InvalidArguments(key + " must be one of: " + ", ".join(schema["enum"]) + ".", [key])
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             raise InvalidArguments(key + " exceeds its maximum length.", [key])
+    if name == "acknowledge_many":
+        try:
+            validate_acknowledgment_ids(args["ids"])
+        except ValueError as exc:
+            raise InvalidArguments(str(exc), ["ids"]) from exc
     if name in ("send_message", "setup") and "to" in args:
         try:
             validate_destination(args["to"])
