@@ -1,9 +1,11 @@
 """Opt-in wake for Codex chats with no live route (0.11). codex queue and open are always stubbed."""
 import hashlib
+import importlib
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,7 @@ import time
 import unittest
 from unittest.mock import patch
 import uuid
+import zipfile
 
 from agentpeers import codex_wake, native
 from agentpeers.core import Bridge, AUTHORITY
@@ -560,6 +563,10 @@ class WakeOnSend(Base):
         later = self.send(fake, "joins timed-out link")
         updated = self.bridge.get(pending[0]["id"])
         wake_id = first["wake"]["id"]
+        saved_state, detail = self.bridge.db.execute(
+            "SELECT state,detail FROM wake_signals WHERE id=?", (wake_id,)).fetchone()
+        self.assertEqual(saved_state, "uncertain")
+        self.assertEqual(json.loads(detail), first["wake"]["detail"])
         receipt = "saved unread; wake queued, app link outcome uncertain after timeout, not retried"
         for message in (first, updated, later):
             wake = message["wake"]
@@ -590,6 +597,18 @@ class WakeOnSend(Base):
         self.assertNotEqual(new["wake"]["id"], wake_id)
         self.assertFalse(new["wake"]["coalesced"])
         self.assertEqual(fresh.calls, [self.queue_argv(), self.open_argv()])
+
+    def test_reopening_store_converts_earlier_link_timeout_state(self):
+        fake = Fake(open_error=subprocess.TimeoutExpired(self.open_argv(), 10))
+        message = self.send(fake)
+        wake = message["wake"]
+        with self.bridge.db:
+            self.bridge.db.execute("UPDATE wake_signals SET state='link_uncertain' WHERE id=?", (wake["id"],))
+        with Bridge() as reopened:
+            row = reopened.db.execute("SELECT state FROM wake_signals WHERE id=?", (wake["id"],)).fetchone()
+            self.assertEqual(row["state"], "uncertain")
+            self.assertEqual(reopened.get(message["id"])["wake"], wake)
+        self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
 
     def test_missing_cli_and_failed_link_are_recorded(self):
         message = self.send(Fake(queue_error=FileNotFoundError("codex")))
@@ -633,6 +652,87 @@ class WakeOnSend(Base):
             self.assertIn("wake is on for it", message["warnings"][0])
             codex_wake.turn_off(self.bridge.db, C, None)
             self.assertIn("must collect them", self.bridge.get(message["id"])["warnings"][0])
+
+
+class MixedVersionWake(Base):
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        root = Path(folder.name)
+        package = "_agentpeers_0114"
+        source = os.environ.get("AGENTPEERS_0114_SOURCE")
+        if source:
+            shutil.copytree(Path(source) / "agentpeers", root / package)
+        else:
+            release = "b078807ab3a92ae4935041d9fb002eba90f98f4f"
+            try:
+                archive = subprocess.check_output(
+                    ["git", "archive", "--format=zip", release, "agentpeers"], cwd=ROOT, stderr=subprocess.PIPE)
+            except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+                raise unittest.SkipTest("0.11.4 source unavailable; set AGENTPEERS_0114_SOURCE") from exc
+            with zipfile.ZipFile(io.BytesIO(archive)) as files:
+                files.extractall(root)
+            (root / "agentpeers").rename(root / package)
+        with patch.object(sys, "path", [str(root), *sys.path]):
+            cls.legacy = importlib.import_module(package + ".core")
+        if sys.modules[package].__version__ != "0.11.4":
+            raise AssertionError("mixed wake fixture requires an AgentPeers 0.11.4 source tree")
+
+    def test_shared_wake_in_both_directions_with_queue_and_link_timeouts(self):
+        old_native, old_wake = self.legacy.native, self.legacy.codex_wake
+        unavailable = old_native.Unavailable("Desktop IPC connection failed", code="desktop_ipc_unsupported",
+                                             live_delivery_attempted=False)
+        outcomes = (
+            ("queued", Fake, "wake queued"),
+            ("uncertain", lambda: Fake(queue_error=subprocess.TimeoutExpired(self.queue_argv(), 20)),
+             "wake uncertain, not retried"),
+            ("link_uncertain", lambda: Fake(open_error=subprocess.TimeoutExpired(self.open_argv(), 10)),
+             "wake queued, app link outcome uncertain after timeout, not retried"),
+        )
+        with patch.object(old_native, "send_codex", side_effect=unavailable), \
+             patch.object(old_native, "codex_sessions", return_value=[]), \
+             patch.object(old_native, "receive_route", return_value={"session_id": A, "status": "available"}), \
+             patch.object(old_wake, "queue_binary", return_value="/fixture/codex"), \
+             patch.object(old_wake, "ownership", return_value={"app": APP}):
+            for old_first in (False, True):
+                for state, fake_for_outcome, receipt in outcomes:
+                    with self.subTest(old_first=old_first, outcome=state), tempfile.TemporaryDirectory() as root, \
+                         patch.dict(os.environ, {"AGENTPEERS_HOME": root}), Bridge() as current, self.legacy.Bridge() as old:
+                        self.assertEqual(old.root, current.root)
+                        codex_wake.turn_on(current.db, C)
+                        self.assert_shared_wake(current, old, old_first, state, fake_for_outcome(), receipt)
+
+    def assert_shared_wake(self, current, old, old_first, state, fake, receipt):
+        writer, follower = (old, current) if old_first else (current, old)
+        calls = [self.queue_argv()]
+        if state != "uncertain":
+            calls.append(self.open_argv())
+        with patch.object(codex_wake.subprocess, "run", side_effect=fake):
+            first = writer.send(A, C, "first", "test only", expects="ack")
+            wake_id = first["wake"]["id"]
+            second = follower.send(A, C, "second", "test only", expects="ack")
+            # An old sender can also join after the new sender sees a legacy timeout.
+            third = old.send(A, C, "third", "test only", expects="ack")
+            reused = writer.send(A, C, "first", "test only", expects="ack", ident=first["id"])
+        self.assertEqual(fake.calls, calls)
+        self.assertTrue(reused["reused_id"])
+        self.assertEqual(reused["wake"]["id"], wake_id)
+        messages = (first, second, third)
+        for index, message in enumerate(messages):
+            shown = current.get(message["id"])
+            wake = shown["wake"]
+            self.assertEqual((wake["id"], wake["state"], wake["coalesced"]), (wake_id, state, index != 0))
+            self.assertEqual(shown["receipt"], "saved unread; " + receipt)
+            self.assertIsNone(shown["read_at"])
+            if state == "link_uncertain":
+                self.assertEqual(wake["detail"]["queued_message"], QUEUE_ID)
+                self.assertTrue(wake["detail"]["link_attempted"])
+                self.assertEqual(old.get(message["id"])["receipt"], "saved unread; wake uncertain, not retried")
+        self.assertEqual({msg["id"] for msg in old.inbox(C, unread=True)}, {msg["id"] for msg in messages})
+        for message in messages:
+            old.ack(message["id"], C)
+            self.assertEqual(current.get(message["id"])["receipt"], "read")
 
 
 class Ownership(Base):

@@ -47,7 +47,7 @@ DISCLOSURE = ("Wake is off unless turned on for a chat. When it is on for a Code
 # Later messages can share a wake while the chat has yet to check its inbox.
 # Past this age a lost wake no longer blocks a new one.
 COALESCE_SECONDS = 3600
-OUTSTANDING = ("queueing", "queued", "uncertain", "link_uncertain")
+OUTSTANDING = ("queueing", "queued", "uncertain")
 QUEUED = re.compile(r"Queued message ([0-9a-fA-F-]{36})")
 # ps flattens argv. Match complete UUIDs even next to quotes, option separators,
 # or the colon of a URN, while excluding fragments of longer identifiers.
@@ -100,6 +100,9 @@ def setup(db):
         message_id TEXT PRIMARY KEY, wake_id TEXT NOT NULL, coalesced INTEGER NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS wake_held (message_id TEXT PRIMARY KEY)""")
     db.execute("""CREATE TABLE IF NOT EXISTS inbox_reads (chat TEXT PRIMARY KEY, read_at REAL NOT NULL)""")
+    # Earlier 0.11.5 builds used a state that 0.11.4 senders cannot coalesce.
+    if db.execute("SELECT 1 FROM wake_signals WHERE state='link_uncertain' LIMIT 1").fetchone():
+        db.execute("UPDATE wake_signals SET state='uncertain' WHERE state='link_uncertain'")
 
 
 def caller():
@@ -207,6 +210,19 @@ def record_inbox_read(db, chat):
                (chat, time.time()))
 
 
+def wake_outcome(state, detail):
+    """Distinguish app-link uncertainty from queue uncertainty in receipts."""
+    if detail.get("queued_message") and detail.get("link_attempted"):
+        if state == "uncertain":
+            return "link_uncertain"
+        # 0.11.4 caught TimeoutExpired together with definite link failures.
+        reason = detail.get("reason", "")
+        if (state == "link_failed" and reason.startswith("could not open the wake link: Command ")
+                and " timed out after " in reason):
+            return "link_uncertain"
+    return state
+
+
 def outstanding(db, chat, now):
     """The newest wake that a message saved for this chat can share, or None.
 
@@ -215,8 +231,12 @@ def outstanding(db, chat, now):
     COALESCE_SECONDS. A failed wake or a failed app link never covers them.
     """
     row = db.execute("SELECT * FROM wake_signals WHERE chat=? ORDER BY created DESC LIMIT 1", (chat,)).fetchone()
-    if row is None or row["state"] not in OUTSTANDING or now - row["created"] > COALESCE_SECONDS:
+    if row is None or now - row["created"] > COALESCE_SECONDS:
         return None
+    if row["state"] not in OUTSTANDING:
+        detail = json.loads(row["detail"]) if row["detail"] else {}
+        if wake_outcome(row["state"], detail) != "link_uncertain":
+            return None
     read = db.execute("SELECT read_at FROM inbox_reads WHERE chat=?", (chat,)).fetchone()
     if read and read[0] >= row["created"]:
         return None
@@ -414,7 +434,8 @@ def run_wake(chat, *, requested_to, root):
             return "link_failed", {**detail, "reason": "open exited " + str(opened.returncode)}
     except subprocess.TimeoutExpired as exc:
         # The app may have received the link before open timed out.
-        return "link_uncertain", {**detail, "reason": "app link outcome unknown: " + str(exc)}
+        # Use a persisted state that older senders recognize as outstanding.
+        return "uncertain", {**detail, "reason": "app link outcome unknown: " + str(exc)}
     except (OSError, subprocess.SubprocessError) as exc:
         return "link_failed", {**detail, "reason": "could not open the wake link: " + str(exc)}
     return "queued", detail
@@ -433,6 +454,9 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
         now = time.time()
         current = outstanding(db, chat, now)
         if current is not None:
+            if current["state"] not in OUTSTANDING:
+                # Let older senders share a timeout we recognized from a legacy row.
+                db.execute("UPDATE wake_signals SET state='uncertain' WHERE id=?", (current["id"],))
             db.execute("INSERT OR IGNORE INTO message_wakes VALUES (?,?,1)", (message_id, current["id"]))
             return current["id"]
         wake = str(uuid.uuid4())
@@ -458,7 +482,7 @@ def receipt(db, message_id, read_at):
                     "saved unread; not woken: no reply expected"}
         return None
     detail = json.loads(row["detail"]) if row["detail"] else {}
-    state = row["state"]
+    state = wake_outcome(row["state"], detail)
     wake = {"id": row["id"], "chat": row["chat"], "state": state, "queued_at": row["created"],
             "coalesced": bool(row["coalesced"]), "detail": detail,
             "receipt": "read" if read_at else RECEIPTS.get(state, "saved unread")}
