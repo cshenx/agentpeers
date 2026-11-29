@@ -885,6 +885,66 @@ class WakeOnSend(Base):
             self.assertIn("must collect them", self.bridge.get(message["id"])["warnings"][0])
 
 
+class LaunchOverlap(Base):
+    def test_inbox_after_launcher_claim_only_shares_a_wake_still_before_exec(self):
+        cases = (("postclaim", "queued", "queued", "initial_skipped"),
+                 ("postclaim", "queue rejection", "failed", "queued"),
+                 ("queue-child", "queued", "queued", "queued"),
+                 ("opening", "queued", "queued", "queued"))
+        for point, outcome, old_state, new_state in cases:
+            with self.subTest(point=point, outcome=outcome), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 ThreadPoolExecutor(max_workers=2) as workers:
+                root = Path(directory)
+                older_id, newer_id = str(uuid.uuid4()), str(uuid.uuid4())
+                effects_file = root / "queue-effects.jsonl"
+                release_older = root / f"{older_id}.release-{point}"
+                release_newer = root / f"{newer_id}.release1"
+                codex_wake.turn_on(bridge.db, C)
+                older = workers.submit(self.fixture_send, root, older_id, C, gates=f"real-queue,{point}",
+                                       outcome=outcome)
+                try:
+                    self.wait_for_fixture_gate(root, older_id, point, older)
+                    first = bridge.get(older_id)["wake"]
+                    (checked_at, started), = bridge.db.execute(
+                        "SELECT checked_at,started FROM wake_queue_checks JOIN wake_queue_launches USING(wake_id) "
+                        "WHERE wake_id=?", (first["id"],))
+                    self.assertEqual(started, 1)
+                    inbox = self.fixture_mcp(root, C, "inbox", unread=True)
+                    self.assertEqual([row["id"] for row in inbox], [older_id])
+
+                    newer = workers.submit(self.fixture_send, root, newer_id, C, gates="1,waiting,real-queue")
+                    self.wait_for_fixture_owner(root, newer_id, 1, newer)
+                    second = bridge.get(newer_id)["wake"]
+                    self.assertNotEqual(first["id"], second["id"])
+                    self.assertLess(checked_at, second["queued_at"])
+                    self.assertEqual(effects_file.exists(), point != "postclaim")
+                    if outcome == "queue rejection":
+                        release_newer.touch()
+                        self.wait_for_fixture_gate(root, newer_id, "waiting", newer)
+                        self.assertFalse(effects_file.exists())
+                    release_older.touch()
+                    self.assertEqual(older.result(timeout=10)["wake"]["state"], old_state)
+                    release_newer.touch()
+                    wake = newer.result(timeout=10)["wake"]
+                finally:
+                    release_older.touch()
+                    release_newer.touch()
+
+                self.assertEqual(wake["state"], new_state, wake)
+                if new_state == "initial_skipped":
+                    self.assertEqual(wake["detail"]["reason"], codex_wake.EARLIER_CHECKED)
+                    self.assertIs(wake["detail"]["queue_attempted"], False)
+                effects = [[older_id, "queue"]]
+                if old_state == "queued":
+                    effects.append([older_id, "open"])
+                if new_state == "queued":
+                    effects.extend([[newer_id, "queue"], [newer_id, "open"]])
+                self.assertEqual([json.loads(line) for line in effects_file.read_text().splitlines()], effects)
+                inbox = self.fixture_mcp(root, C, "inbox", unread=True)
+                self.assertEqual({row["id"] for row in inbox if row["read_at"] is None}, {older_id, newer_id})
+
+
 class MixedVersionWake(Base):
     @classmethod
     def setUpClass(cls):

@@ -59,9 +59,11 @@ def main(source, package, actor, message_id, named, outcome, gates):
 
     def command(argv, **kwargs):
         ident = chat.split(":", 1)[1]
-        if argv[0] == sys.executable and "preclaim" in gates:
-            # Pause in the spawned child before entering the actual launcher.
-            argv = [*argv[:3], __file__, "--preclaim", message_id, *argv[3:]]
+        if argv[0] == sys.executable and len(argv) > 3 and Path(argv[3]).name == "_wake_queue.py":
+            for point in ("preclaim", "postclaim"):
+                if point in gates:
+                    argv = [*argv[:3], __file__, "--launcher", point, message_id, *argv[3:]]
+                    break
         if "scan-queue" in gates:
             if argv[0] == "/usr/sbin/lsof":
                 return subprocess.CompletedProcess(argv, 1, "", "")
@@ -178,9 +180,19 @@ def main(source, package, actor, message_id, named, outcome, gates):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--preclaim":
-        hold(Path.cwd(), sys.argv[2], "preclaim", "release-preclaim")
-        sys.argv = sys.argv[3:]
+    if sys.argv[1] == "--launcher":
+        point, message_id = sys.argv[2:4]
+        if point == "preclaim":
+            hold(Path.cwd(), message_id, point, f"release-{point}")
+        else:
+            execvp = os.execvp
+
+            def gated_execvp(*args):
+                hold(Path.cwd(), message_id, point, f"release-{point}")
+                execvp(*args)
+
+            os.execvp = gated_execvp
+        sys.argv = sys.argv[4:]
         runpy.run_path(sys.argv[0], run_name="__main__")
     else:
         main(*sys.argv[1:])

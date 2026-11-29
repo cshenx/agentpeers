@@ -1,5 +1,7 @@
 """Claim a Codex queue launch in the child before executing the CLI."""
-from contextlib import closing
+from contextlib import closing, contextmanager, ExitStack
+import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -10,8 +12,29 @@ WAKE_DISABLED = "wake was turned off before queueing"
 RECHECK_ELIGIBILITY = 75
 
 
-def main(path, wake):
-    command = json.load(sys.stdin)
+@contextmanager
+def pre_exec_lock(path, rowid, *, create=False):
+    """Yield True for an acquired lock, False for contention, or None if unavailable."""
+    flags = os.O_WRONLY | os.O_NOFOLLOW
+    if create:
+        flags |= os.O_CREAT
+    try:
+        fd = os.open(Path(path).with_name("wake-launch.lock"), flags, 0o600)
+    except OSError:
+        yield None
+        return
+    with os.fdopen(fd, "wb"):
+        # Each reservation uses one byte beyond EOF. The non-inheritable fd
+        # releases the child's lock on exec, even if the CLI has yet to return.
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, rowid)
+        except OSError as exc:
+            yield False if exc.errno in (errno.EACCES, errno.EAGAIN) else None
+        else:
+            yield True
+
+
+def claim(path, wake, locks):
     uri = Path(path).absolute().as_uri() + "?mode=rw"
     with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db, db:
         # Serialize the opt-in read and launch claim with wake off.
@@ -44,14 +67,25 @@ def main(path, wake):
         if changed:
             return RECHECK_ELIGIBILITY
 
+        locks.enter_context(pre_exec_lock(path, rowid, create=True))
         db.execute("UPDATE wake_queue_launches SET started=1 WHERE wake_id=?", (wake,))
-    try:
-        os.execvp(command[0], command)
-    except OSError as exc:
-        # Publish the exec failure even if the sender exits before recording its receipt.
-        reason = "Codex CLI not found: " if isinstance(exc, FileNotFoundError) else "Could not start Codex CLI: "
-        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db, db:
-            db.execute("UPDATE wake_queue_launches SET error=? WHERE wake_id=?", (reason + str(exc), wake))
+    return 0
+
+
+def main(path, wake):
+    command = json.load(sys.stdin)
+    with ExitStack() as locks:
+        result = claim(path, wake, locks)
+        if result:
+            return result
+        try:
+            os.execvp(command[0], command)
+        except OSError as exc:
+            # Publish the exec failure even if the sender exits before recording its receipt.
+            reason = "Codex CLI not found: " if isinstance(exc, FileNotFoundError) else "Could not start Codex CLI: "
+            uri = Path(path).absolute().as_uri() + "?mode=rw"
+            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db, db:
+                db.execute("UPDATE wake_queue_launches SET error=? WHERE wake_id=?", (reason + str(exc), wake))
     return 1
 
 

@@ -24,7 +24,7 @@ import time
 import uuid
 
 from . import native
-from ._wake_queue import WAKE_DISABLED, RECHECK_ELIGIBILITY
+from ._wake_queue import WAKE_DISABLED, RECHECK_ELIGIBILITY, pre_exec_lock
 from .addressing import codex_session_key
 from .config import setting, connection, connection_env
 from .retirement import retired_routes, route_key
@@ -60,7 +60,7 @@ PRE_QUEUE_TERMINAL = ("failed", "refused_owner", "refused_uncertain", "refused_r
 INBOX_COLLECTED_BEFORE_RESERVATION = "inbox_collected_before_reservation"
 INBOX_COLLECTED_BEFORE_QUEUE = "inbox_collected_before_queue"
 SUPERSEDED = "a newer wake reservation superseded it"
-EARLIER_CHECKED = "an earlier wake passed its queue checks after this wake was reserved"
+EARLIER_CHECKED = "an earlier wake could cover the messages pending for this reservation"
 QUEUE_UNRESOLVED = "another wake could already have queued a signal"
 UNTRACKED_QUEUE_UNRESOLVED = "another wake without launch tracking may already have queued a signal"
 COLLECTED = "an inbox check covered the pending messages before queueing"
@@ -129,6 +129,8 @@ def setup(db):
     db.execute("""CREATE TABLE IF NOT EXISTS wake_queue_checks (wake_id TEXT PRIMARY KEY, checked_at REAL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS wake_queue_launches (
         wake_id TEXT PRIMARY KEY, sender_pid INTEGER NOT NULL, started INTEGER NOT NULL DEFAULT 0, error TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS wake_queue_overlaps (
+        wake_id TEXT NOT NULL, earlier_wake_id TEXT NOT NULL, PRIMARY KEY (wake_id, earlier_wake_id)) WITHOUT ROWID""")
     # Earlier 0.11.5 builds used a state that 0.11.4 senders cannot coalesce.
     if db.execute("SELECT 1 FROM wake_signals WHERE state='link_uncertain' LIMIT 1").fetchone():
         db.execute("UPDATE wake_signals SET state='uncertain' WHERE state='link_uncertain'")
@@ -484,11 +486,21 @@ def _definitely_failed(row):
     return detail.get("queue_rejected") is True or str(detail.get("reason", "")).startswith("Codex CLI not found: ")
 
 
-def _reserve_wake(db, chat, now):
+def _reserve_wake(db, chat, now, root):
     wake = str(uuid.uuid4())
     db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,NULL)", (wake, chat, now, "queueing"))
     db.execute("INSERT INTO wake_queue_checks(wake_id) VALUES (?)", (wake,))
     db.execute("INSERT INTO wake_queue_launches(wake_id,sender_pid) VALUES (?,?)", (wake, os.getpid()))
+    # Mail is already visible in the inbox. A launcher that still holds its
+    # pre-exec lock can cover it even when a read closed sharing after the claim.
+    # Save the observation now, since the lock disappears when the CLI starts.
+    active = db.execute("SELECT s.id,s.rowid FROM wake_queue_launches l JOIN wake_signals s ON s.id=l.wake_id "
+                        "WHERE s.chat=? AND s.state='queueing' AND s.created>=? AND l.started=1 AND l.error IS NULL",
+                        (chat, now - COALESCE_SECONDS))
+    for earlier, rowid in active:
+        with pre_exec_lock(root / "messages.sqlite3", rowid) as acquired:
+            if acquired is False:
+                db.execute("INSERT INTO wake_queue_overlaps VALUES (?,?)", (wake, earlier))
     return wake
 
 
@@ -519,6 +531,7 @@ def _sender_running(pid):
 def _cancel_unclaimed_wake(db, wake, now):
     # The caller holds the write lock that a launcher would need to claim the wake.
     db.execute("DELETE FROM wake_queue_launches WHERE wake_id=?", (wake,))
+    db.execute("DELETE FROM wake_queue_overlaps WHERE wake_id=?", (wake,))
     detail = {"queue_attempted": False, "link_attempted": False, "finished_at": now,
               "reason": "the sender exited before launching the Codex CLI"}
     db.execute("UPDATE wake_signals SET state='failed',detail=? WHERE id=?", (json.dumps(detail), wake))
@@ -607,10 +620,12 @@ def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), can_wait):
     only_retired = False
     for (requested_to,) in _uncollected_messages(db, wake):
         if route_key(requested_to) not in retired:
-            # The older signal can cover this work if the queue decision was
-            # made after this reservation. A prelaunch failure cannot cover it.
-            earlier = db.execute(competing + "AND (s.created,s.rowid)<(?,?) AND q.checked_at>=?",
-                                 (*order, current["created"])).fetchall()
+            # The older queue can cover this work if it was checked or still
+            # waiting to exec after the mail became visible. A rejection lets
+            # this wake queue instead.
+            earlier = db.execute(competing + "AND (s.created,s.rowid)<(?,?) AND (q.checked_at>=? OR EXISTS "
+                                 "(SELECT 1 FROM wake_queue_overlaps WHERE wake_id=? AND earlier_wake_id=s.id))",
+                                 (*order, current["created"], wake)).fetchall()
             reason, pending_earlier = _queue_conflict(db, earlier, EARLIER_CHECKED, now)
             if reason:
                 return reason
@@ -733,7 +748,7 @@ def run_wake(chat, *, requested_to, root, queue, check_eligibility):
     return "queued", detail
 
 
-def resolve_exact_followers(db, chat, refused_wake, refusal, now, *, can_wait):
+def resolve_exact_followers(db, chat, refused_wake, refusal, now, *, root, can_wait):
     """Resolve exact-ID followers in the transaction that records the name refusal."""
     # A resolved name or pinned named reply keeps the original refusal.
     exact = db.execute(
@@ -751,7 +766,7 @@ def resolve_exact_followers(db, chat, refused_wake, refusal, now, *, can_wait):
     followup = None
     links = []
     if unseen and reason is None:
-        followup = _reserve_wake(db, chat, now)
+        followup = _reserve_wake(db, chat, now, root)
         links.extend((followup, index != 0, ident) for index, ident in enumerate(unseen))
     elif unseen and reason == SUPERSEDED:
         newer = outstanding(db, chat, now)
@@ -817,6 +832,7 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
         db.execute("UPDATE wake_signals SET state=?,detail=? WHERE id=?",
                    (state, json.dumps({**detail, "finished_at": now}), wake))
         db.execute("DELETE FROM wake_queue_launches WHERE wake_id=?", (wake,))
+        db.execute("DELETE FROM wake_queue_overlaps WHERE wake_id=?", (wake,))
         _record_collected_messages(db, collected)
 
     def check_eligibility(retired, detail):
@@ -878,7 +894,8 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
                     # Capture selection evidence while the messages still point to this wake.
                     collected = _collected_message_ids(db, wake)
                 now = time.time()
-                followup = resolve_exact_followers(db, chat, wake, detail, now, can_wait=can_wait) if recover_exact else None
+                followup = (resolve_exact_followers(db, chat, wake, detail, now, root=root, can_wait=can_wait)
+                            if recover_exact else None)
                 record_outcome(state, detail, now)
             return followup
         except _WaitForQueue as other:
@@ -921,7 +938,7 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
             if linked.rowcount:
                 db.execute("INSERT INTO wake_joins VALUES (?,?)", (message_id, now))
             return current["id"]
-        wake = _reserve_wake(db, chat, now)
+        wake = _reserve_wake(db, chat, now, root)
         db.execute("INSERT INTO message_wakes VALUES (?,?,0)", (message_id, wake))
     followup = complete_wake(db, wake, chat, requested_to=requested_to, root=root)
     if followup is not None:
