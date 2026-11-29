@@ -914,8 +914,7 @@ mcp.serve(actor=sys.argv[2])
                         else:
                             self.assertEqual(receipt["wake"]["state"], "initial_skipped" if not named else "skipped")
                             self.assertEqual(receipt["wake"]["detail"]["reason"],
-                                             "a newer wake reservation superseded it" if phase != "follow-up" else
-                                             "The follow-up is no longer eligible.")
+                                             "a newer wake reservation superseded it")
                             self.assertIs(receipt["wake"]["detail"]["queue_attempted"], False)
                             if phase == "before follow-up reservation":
                                 self.assertEqual(receipt["receipt"],
@@ -1011,13 +1010,20 @@ mcp.serve(actor=sys.argv[2])
                         queued = bridge.get(messages[unseen])["wake"]
                         self.assertEqual(queued["state"], "queued", queued["detail"])
                         self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+                        missed = bridge.get(messages[unseen])
+                        seen = C if unseen == alternate else alternate
+                        collected = bridge.get(messages[seen])
+                        for field in ("delivery_note", "destination_note"):
+                            self.assertNotIn("collected the message", missed[field])
+                            self.assertIn("collected the message", collected[field])
+                            self.assertNotIn("skipped queueing", missed[field])
                         if phase != "initial":
                             self.assertNotEqual(queued["id"], sent["wake"]["id"])
                         if phase == "before follow-up reservation":
-                            seen = C if unseen == alternate else alternate
-                            collected = bridge.get(messages[seen])
                             self.assertEqual(collected["wake"]["state"], "skipped")
                             self.assertIsNone(collected["read_at"])
+                        else:
+                            self.assertNotIn("skipped queueing", collected["delivery_note"])
 
     def test_newer_refusal_before_queue_preserves_pending_uncollected_work(self):
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
@@ -1322,31 +1328,98 @@ mcp.serve(actor=sys.argv[2])
                 old.ack(message["id"], C)
                 self.assertEqual(self.bridge.get(message["id"])["receipt"], "read")
 
-    def test_legacy_inbox_read_stops_a_reserved_followup_and_can_read_its_receipt(self):
-        fake, pending = Fake(), []
+    def test_collection_receipt_survives_ownership_retries_and_acknowledgment(self):
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
-        codex_wake.turn_on(self.bridge.db, C)
+        reason = "the recipient collected its inbox before queueing"
+        for phase in ("initial", "before follow-up reservation", "follow-up"):
+            for legacy in (False, True):
+                with self.subTest(phase=phase, legacy_reader=legacy), tempfile.TemporaryDirectory() as root, \
+                     patch.dict(os.environ, {"AGENTPEERS_HOME": root}), Bridge() as bridge, \
+                     patch.object(self, "bridge", bridge):
+                    codex_wake.turn_on(bridge.db, C)
+                    fake, pending = Fake(), []
+                    to = C if phase == "initial" else alternate
+                    actor = to if legacy else alternate
+                    body = "first exact send" if phase == "initial" else "mail for the reader"
 
-        def during_ownership():
-            pending.append(self.send(fake, "mail for the legacy reader", to=alternate))
-            self.set_retirement_registry([{"retired": NAME, "replacement": None}])
+                    def collect():
+                        with Bridge() as reader:
+                            rows = (self.legacy_mcp(actor, "inbox", unread=True) if legacy else
+                                    reader.inbox(actor, unread=True))
+                            returned = {row["id"]: row for row in rows}
+                            self.assertIn(pending[0], returned)
+                            self.assertIsNone(returned[pending[0]]["read_at"])
+                            self.assertNotIn(pending[1], returned)
+                        self.assertEqual(fake.calls, [])
 
-        def during_followup():
-            self.assertEqual([row["id"] for row in self.legacy_mcp(alternate, "inbox", unread=True)],
-                             [pending[0]["id"]])
+                    def join_and_acknowledge():
+                        follower = self.send(fake, "acknowledged without inbox collection", to=to)
+                        self.assertTrue(follower["wake"]["coalesced"])
+                        bridge.ack(follower["id"], actor)
+                        pending.append(follower["id"])
 
-        self.send_with_pending_named_wake(fake, during_ownership, during_followup=during_followup)
-        self.assertEqual(fake.calls, [])
-        ident = pending[0]["id"]
-        current = self.bridge.get(ident)
-        self.assertEqual(current["wake"]["state"], "skipped")
-        self.assertEqual(current["receipt"], "saved unread; not woken: follow-up no longer eligible")
-        receipt = self.legacy_mcp(alternate, "message_status", id=ident)
-        self.assertEqual(receipt["receipt"], "saved unread; wake failed, not retried")
-        self.assertFalse(receipt["wake"]["detail"]["queue_attempted"])
-        first = self.legacy_mcp(alternate, "acknowledge", id=ident)
-        current = self.bridge.ack(ident, C)
-        self.assertEqual((current["read_at"], current["read_by"]), (first["read_at"], alternate))
+                    def initial(ident):
+                        pending.append(ident)
+                        join_and_acknowledge()
+                        collect()
+
+                    def named():
+                        pending.append(self.send(fake, body, to=to)["id"])
+                        join_and_acknowledge()
+                        self.set_retirement_registry([{"retired": NAME, "replacement": None}])
+                        if phase == "before follow-up reservation":
+                            collect()
+
+                    if phase == "initial":
+                        current = self.send_with_pending_initial_wake(fake, initial)
+                    else:
+                        self.send_with_pending_named_wake(fake, named, during_followup=collect if phase == "follow-up" else None)
+                        current = bridge.get(pending[0])
+
+                    ident = pending[0]
+                    wake = current["wake"]
+                    self.assertEqual(wake["state"], "initial_skipped" if phase == "initial" else "skipped")
+                    self.assertEqual(wake["detail"]["reason"], reason)
+                    self.assertEqual(current["receipt"], "saved unread; not woken: " + reason)
+                    self.assertFalse(wake["detail"]["queue_attempted"])
+                    self.assertFalse(wake["detail"]["link_attempted"])
+                    self.assertEqual(current["delivery"], "unavailable")
+                    self.assertIsNone(current["read_at"])
+                    self.assertIsNone(current["read_by"])
+                    ack_only = bridge.get(pending[1])
+                    self.assertEqual(ack_only["delivery"], "read")
+                    for field in ("delivery_note", "destination_note"):
+                        self.assertIn("collected the message from its AgentPeers inbox", current[field])
+                        self.assertIn("AgentPeers skipped queueing a wake signal.", current[field])
+                        self.assertIn("Acknowledgment is still pending.", current[field])
+                        self.assertIn("Task completion requires separate evidence.", current[field])
+                        self.assertNotIn("to collect", current[field])
+                        self.assertNotIn("can collect", current[field])
+                        self.assertNotIn("collected the message", ack_only[field])
+
+                    old = self.legacy_mcp(to, "message_status", id=ident)
+                    self.assertEqual(old["wake"]["state"], "failed")
+                    self.assertEqual(old["wake"]["detail"], wake["detail"])
+                    self.assertIsNone(old["read_at"])
+                    wake_count = bridge.db.execute("SELECT count(*) FROM wake_signals").fetchone()[0]
+                    again = self.send(fake, body, to=to, ident=ident)
+                    self.assertTrue(again["reused_id"])
+                    for field in ("wake", "delivery_note", "destination_note"):
+                        self.assertEqual(again[field], current[field])
+
+                    ack = (self.legacy_mcp(actor, "acknowledge", id=ident) if legacy else bridge.ack(ident, actor))
+                    again = self.send(fake, body, to=to, ident=ident)
+                    self.assertTrue(again["reused_id"])
+                    self.assertEqual((again["receipt"], again["delivery"]), ("read", "read"))
+                    self.assertEqual((again["read_at"], again["read_by"]), (ack["read_at"], actor))
+                    self.assertEqual(again["wake"]["id"], wake["id"])
+                    for field in ("delivery_note", "destination_note"):
+                        self.assertIn("collected the message", again[field])
+                        self.assertIn("The recipient has acknowledged it.", again[field])
+                        self.assertIn("Task completion requires separate evidence.", again[field])
+                        self.assertNotIn("still pending", again[field])
+                    self.assertEqual(bridge.db.execute("SELECT count(*) FROM wake_signals").fetchone()[0], wake_count)
+                    self.assertEqual(fake.calls, [])
 
     def test_reserved_exact_followup_checks_the_requested_routes_of_legacy_followers(self):
         follower_name = "other-fixture-name"
@@ -1802,7 +1875,7 @@ class Concurrency(Base):
                 resume.set()
             return pending.result(timeout=10)
 
-    def assert_initial_wake_receipt(self, message, reason, *, acknowledged=False):
+    def assert_initial_wake_receipt(self, message, reason, *, acknowledged=False, collected=False):
         wake = message["wake"]
         self.assertEqual(wake["state"], "initial_skipped")
         self.assertEqual(wake["detail"]["reason"], reason)
@@ -1820,15 +1893,18 @@ class Concurrency(Base):
             self.assertEqual(wake["receipt"], expected)
             self.assertEqual(message["receipt"], expected)
             self.assertEqual(message["delivery"], "unavailable")
-            self.assertTrue(message["delivery_note"].startswith(
-                "Saved unread; not woken: " + reason + ". Not delivered."))
+            if collected:
+                self.assertIn("collected the message from its AgentPeers inbox", message["delivery_note"])
+            else:
+                self.assertTrue(message["delivery_note"].startswith(
+                    "Saved unread; not woken: " + reason + ". Not delivered."))
             self.assertIn("Do not resend", message["delivery_note"])
 
-    def assert_initial_wake_stops(self, change, reason, *, acknowledged=False):
+    def assert_initial_wake_stops(self, change, reason, *, acknowledged=False, collected=False):
         fake = Fake()
         message = self.send_with_pending_initial_wake(fake, change)
         self.assertEqual(fake.calls, [])
-        self.assert_initial_wake_receipt(message, reason, acknowledged=acknowledged)
+        self.assert_initial_wake_receipt(message, reason, acknowledged=acknowledged, collected=collected)
 
         codex_wake.turn_on(self.bridge.db, C)
         reused = self.send(fake, "first exact send", ident=message["id"])
@@ -1841,7 +1917,7 @@ class Concurrency(Base):
         def collect(message_id):
             self.assertIn(message_id, {row["id"] for row in self.bridge.inbox(C, unread=True)})
 
-        self.assert_initial_wake_stops(collect, "the recipient collected its inbox before queueing")
+        self.assert_initial_wake_stops(collect, "the recipient collected its inbox before queueing", collected=True)
 
     def test_handoff_collection_during_reservation_preserves_uncollected_exact_work(self):
         foreign = "claude:" + OTHER.split(":", 1)[1]
@@ -1933,10 +2009,10 @@ class Concurrency(Base):
         older = self.send_with_pending_initial_wake(fake, collect_and_send)
         self.assertNotEqual(older["wake"]["id"], newer[0]["wake"]["id"])
         reason = "a newer wake reservation superseded it"
-        self.assert_initial_wake_receipt(older, reason)
+        self.assert_initial_wake_receipt(older, reason, collected=True)
         reused = self.send(fake, "first exact send", ident=older["id"])
         self.assertTrue(reused["reused_id"])
-        self.assert_initial_wake_receipt(reused, reason)
+        self.assert_initial_wake_receipt(reused, reason, collected=True)
         self.assertEqual(self.bridge.get(newer[0]["id"])["wake"], newer[0]["wake"])
         self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
 

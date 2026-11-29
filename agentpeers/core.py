@@ -163,13 +163,19 @@ class Bridge:
         if wake:
             result["receipt"] = wake["receipt"]
         collection_note = None
-        if not wake and detail.get("wake_skip_reason") == codex_wake.INBOX_COLLECTED_BEFORE_RESERVATION:
-            result["receipt"] = ("read" if result["read_at"] else
-                                 "no wake queued because the recipient already collected the message")
+        collected_before_reservation = (not wake and detail.get("wake_skip_reason") ==
+                                        codex_wake.INBOX_COLLECTED_BEFORE_RESERVATION)
+        if collected_before_reservation or detail.get(codex_wake.INBOX_COLLECTED_BEFORE_QUEUE) is True:
+            if collected_before_reservation:
+                result["receipt"] = ("read" if result["read_at"] else
+                                     "no wake queued because the recipient already collected the message")
+            when = "before wake reservation" if collected_before_reservation else "before queueing"
+            skipped = (collected_before_reservation or
+                       (wake and wake.get("detail", {}).get("queue_attempted") is False))
             acknowledgment = ("The recipient has acknowledged it." if result["read_at"] else
                               "Acknowledgment is still pending.")
-            collection_note = ("The recipient collected the message from its AgentPeers inbox before wake reservation. "
-                               "AgentPeers skipped queueing a wake signal. " + acknowledgment +
+            collection_note = (f"The recipient collected the message from its AgentPeers inbox {when}. "
+                               + ("AgentPeers skipped queueing a wake signal. " if skipped else "") + acknowledgment +
                                " Task completion requires separate evidence.")
             result["delivery_note"] = "Automatic delivery was unavailable. " + collection_note + " Do not resend."
         elif unverified_save:
@@ -227,6 +233,8 @@ class Bridge:
                 " The message is saved for the recipient to collect from its mailbox; "
                 "it will not automatically arrive when the chat is reopened." if result["recipient"] else
                 " No recipient mailbox assigned; nothing was saved for delivery.")
+        elif collection_note:
+            result["destination_note"] = collection_note
         elif result["status"] == "unavailable" and not result["recipient"]:
             result["destination_note"] = "No recipient mailbox assigned; nothing was saved for delivery."
         if result["status"] == "unavailable" and not result["recipient"]:

@@ -52,6 +52,7 @@ COALESCE_SECONDS = 3600
 OUTSTANDING = ("queueing", "queued", "uncertain")
 PRE_QUEUE_TERMINAL = ("failed", "refused_owner", "refused_uncertain", "refused_retired", "refused_retirement_unverified")
 INBOX_COLLECTED_BEFORE_RESERVATION = "inbox_collected_before_reservation"
+INBOX_COLLECTED_BEFORE_QUEUE = "inbox_collected_before_queue"
 SUPERSEDED = "a newer wake reservation superseded it"
 COLLECTED = "the recipient collected its inbox before queueing"
 FOLLOWUP_INELIGIBLE = "The follow-up is no longer eligible."
@@ -251,12 +252,10 @@ def wake_outcome(state, detail):
     return state
 
 
-# A legacy watermark covers the literal mailbox spelling. Only a recorded
-# selection proves that a read by another mailbox collected the message.
-# A follower can join after a partial read even if it reserved its ID before the read.
+# Legacy watermarks cover literal spellings; recorded selections prove handoff collection.
+COLLECTION_START = "max(s.created,m.created,coalesce(j.joined_at,s.created))"
 INBOX_SELECTED = "EXISTS (SELECT 1 FROM inbox_collections i WHERE i.message_id=m.id)"
-UNCOLLECTED = ("m.read_at IS NULL AND NOT " + INBOX_SELECTED + " AND (r.read_at IS NULL OR "
-               "r.read_at < max(s.created,m.created,coalesce(j.joined_at,s.created)))")
+UNCOLLECTED = "m.read_at IS NULL AND NOT " + INBOX_SELECTED + " AND (r.read_at IS NULL OR r.read_at < " + COLLECTION_START + ")"
 EXACT_ROUTE = "codex_session_key(m.recipient)=? AND codex_session_key(mr.requested_to)=?"
 
 
@@ -269,6 +268,27 @@ def _uncollected_messages(db, wake):
                       "LEFT JOIN wake_joins j ON j.message_id=m.id "
                       "LEFT JOIN inbox_reads r ON r.chat=m.recipient "
                       "WHERE w.wake_id=? AND " + UNCOLLECTED, (wake,))
+
+
+def _collected_message_ids(db, wake):
+    # Only credit a watermark whose inbox could see this message. For already
+    # acknowledged messages, an unread-only inbox call after the ack proves nothing.
+    return [row[0] for row in db.execute(
+        "SELECT m.id FROM message_wakes w JOIN messages m ON m.id=w.message_id "
+        "JOIN wake_signals s ON s.id=w.wake_id LEFT JOIN wake_joins j ON j.message_id=m.id "
+        "LEFT JOIN inbox_reads r ON r.chat=m.recipient "
+        "LEFT JOIN codex_inbox_reads c ON c.chat=s.chat AND c.chat=codex_session_key(m.recipient) "
+        "WHERE w.wake_id=? AND (" + INBOX_SELECTED + " OR (r.read_at >= " + COLLECTION_START + " "
+        "AND (m.read_at IS NULL OR r.read_at < m.read_at)) OR (c.read_at >= " + COLLECTION_START + " "
+        "AND (m.read_at IS NULL OR c.read_at < m.read_at)))", (wake,))]
+
+
+def _record_collected_messages(db, message_ids):
+    for ident in message_ids:
+        stored = db.execute("SELECT detail FROM messages WHERE id=?", (ident,)).fetchone()
+        detail = json.loads(stored[0] or "{}")
+        detail[INBOX_COLLECTED_BEFORE_QUEUE] = True
+        db.execute("UPDATE messages SET detail=? WHERE id=?", (json.dumps(detail), ident))
 
 
 def outstanding(db, chat, now):
@@ -471,12 +491,6 @@ def _pending_wake_ineligibility(db, chat, wake, now, *, retired=()):
     return COLLECTED if unread else "no unread messages remained for this wake"
 
 
-def _initial_wake_ineligibility(db, chat, wake, retired):
-    with db:
-        db.execute("BEGIN")  # Release the read snapshot before running Codex.
-        return _pending_wake_ineligibility(db, chat, wake, time.time(), retired=retired)
-
-
 def run_wake(chat, *, requested_to, root, before_queue=None, check_initial_eligibility=None):
     """Check the route and wake eligibility before queueing. Never retry.
 
@@ -504,16 +518,16 @@ def run_wake(chat, *, requested_to, root, before_queue=None, check_initial_eligi
     if route_key(requested_to) in retired:
         return "refused_retired", {**detail, "reason": "The destination chat is retired.",
                                    "retired_name_only": True}
-    if before_queue is not None and not before_queue(retired):
-        # Older clients need a known terminal state to format the receipt.
-        return "failed", {**detail, "followup_skipped": True, "reason": FOLLOWUP_INELIGIBLE}
-    if check_initial_eligibility is not None:
+    check_eligibility = before_queue if before_queue is not None else check_initial_eligibility
+    if check_eligibility is not None:
         try:
-            reason = check_initial_eligibility(retired)
+            reason = check_eligibility(retired)
         except sqlite3.Error as exc:
             return "failed", {**detail, "reason": "Could not verify wake eligibility: " + str(exc)}
         if reason is not None:
-            return "failed", {**detail, "initial_skipped": True, "reason": reason}
+            # Older clients need a known terminal state to format the receipt.
+            skipped = "followup_skipped" if before_queue is not None else "initial_skipped"
+            return "failed", {**detail, skipped: True, "reason": reason}
     detail.update(queue_attempted=True, codex=binary)
     try:
         result = subprocess.run([binary, "queue", "--thread", ident, "--message", WAKE_TEXT],
@@ -559,6 +573,7 @@ def resolve_exact_followers(db, chat, refused_wake, refusal, now):
     if not exact:
         return None
 
+    _record_collected_messages(db, _collected_message_ids(db, refused_wake))
     reason = _pending_wake_ineligibility(db, chat, refused_wake, now)
     unseen = [row["id"] for row in exact if row["uncollected"]]
     followup = None
@@ -602,17 +617,21 @@ def resolve_exact_followers(db, chat, refused_wake, refusal, now):
     return followup
 
 
-def complete_wake(db, wake, chat, *, requested_to, root, recheck_eligibility=False, check_initial_eligibility=None):
-    def eligible(retired):
+def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
+    collected = []
+
+    def check_eligibility(retired):
         # Release the mailbox snapshot before calling the external queue.
         with db:
             db.execute("BEGIN")
-            return _pending_wake_ineligibility(db, chat, wake, time.time(), retired=retired) is None
+            reason = _pending_wake_ineligibility(db, chat, wake, time.time(), retired=retired)
+            collected.extend(_collected_message_ids(db, wake))
+            return reason
 
     try:
         state, detail = run_wake(chat, requested_to=requested_to, root=root,
-                                 before_queue=eligible if recheck_eligibility else None,
-                                 check_initial_eligibility=check_initial_eligibility)
+                                 before_queue=check_eligibility if is_followup else None,
+                                 check_initial_eligibility=None if is_followup else check_eligibility)
     except Exception as exc:  # Never let a wake failure change the stored message.
         state, detail = "uncertain", {"reason": "wake outcome unknown: " + str(exc)}
     recover_exact = (state == "refused_retired" and detail.get("retired_name_only")
@@ -624,6 +643,7 @@ def complete_wake(db, wake, chat, *, requested_to, root, recheck_eligibility=Fal
         followup = resolve_exact_followers(db, chat, wake, detail, now) if recover_exact else None
         db.execute("UPDATE wake_signals SET state=?,detail=? WHERE id=?",
                    (state, json.dumps({**detail, "finished_at": now}), wake))
+        _record_collected_messages(db, collected)
     return followup
 
 
@@ -667,12 +687,11 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
         wake = str(uuid.uuid4())
         db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,NULL)", (wake, chat, now, "queueing"))
         db.execute("INSERT INTO message_wakes VALUES (?,?,0)", (message_id, wake))
-    followup = complete_wake(db, wake, chat, requested_to=requested_to, root=root,
-                             check_initial_eligibility=lambda retired: _initial_wake_ineligibility(db, chat, wake, retired))
+    followup = complete_wake(db, wake, chat, requested_to=requested_to, root=root)
     if followup is not None:
         # Only the owner of the refused wake can reserve this attempt. It uses
         # the exact chat ID and checks current eligibility after ownership and retirement.
-        complete_wake(db, followup, chat, requested_to=chat, root=root, recheck_eligibility=True)
+        complete_wake(db, followup, chat, requested_to=chat, root=root, is_followup=True)
     return wake
 
 
