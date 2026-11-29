@@ -2008,7 +2008,8 @@ class Concurrency(Base):
                     self.assertEqual(receipt["wake"], sent["wake"])
                     for field in ("delivery_note", "destination_note"):
                         if collect:
-                            self.assertIn("collected the message from its AgentPeers inbox", receipt[field])
+                            self.assertIn("inbox check selected this message for its response", receipt[field])
+                    self.assertIn("Client receipt is unconfirmed", receipt[field])
                             self.assertIn("Acknowledgment is still pending.", receipt[field])
                             self.assertNotIn("to collect", receipt[field])
                             self.assertNotIn("can collect", receipt[field])
