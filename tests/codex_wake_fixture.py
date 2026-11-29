@@ -1,4 +1,4 @@
-"""Run one fixture send through a real MCP server with gated wakes and no live routes."""
+"""Run one fixture MCP request with gated wakes and no live routes."""
 import importlib
 import json
 from pathlib import Path

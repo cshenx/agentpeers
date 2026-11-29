@@ -54,6 +54,7 @@ PRE_QUEUE_TERMINAL = ("failed", "refused_owner", "refused_uncertain", "refused_r
 INBOX_COLLECTED_BEFORE_RESERVATION = "inbox_collected_before_reservation"
 INBOX_COLLECTED_BEFORE_QUEUE = "inbox_collected_before_queue"
 SUPERSEDED = "a newer wake reservation superseded it"
+EARLIER_CHECKED = "an earlier wake passed its queue checks after this wake was reserved"
 COLLECTED = "an inbox check covered the pending messages before queueing"
 FOLLOWUP_INELIGIBLE = "The follow-up is no longer eligible."
 QUEUED = re.compile(r"Queued message ([0-9a-fA-F-]{36})")
@@ -117,6 +118,7 @@ def setup(db):
     db.execute("""CREATE TABLE IF NOT EXISTS codex_inbox_reads (chat TEXT PRIMARY KEY, read_at REAL NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS inbox_collections (message_id TEXT PRIMARY KEY) WITHOUT ROWID""")
     db.execute("""CREATE TABLE IF NOT EXISTS wake_joins (message_id TEXT PRIMARY KEY, joined_at REAL NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS wake_queue_checks (wake_id TEXT PRIMARY KEY, checked_at REAL)""")
     # Earlier 0.11.5 builds used a state that 0.11.4 senders cannot coalesce.
     if db.execute("SELECT 1 FROM wake_signals WHERE state='link_uncertain' LIMIT 1").fetchone():
         db.execute("UPDATE wake_signals SET state='uncertain' WHERE state='link_uncertain'")
@@ -458,6 +460,13 @@ def _stopped_before_queue(row):
     return isinstance(detail, dict) and detail.get("queue_attempted") is False
 
 
+def _reserve_wake(db, chat, now):
+    wake = str(uuid.uuid4())
+    db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,NULL)", (wake, chat, now, "queueing"))
+    db.execute("INSERT INTO wake_queue_checks(wake_id) VALUES (?)", (wake,))
+    return wake
+
+
 def _pending_wake_ineligibility(db, chat, wake, now, *, retired=()):
     """Check the work already attached to a reservation in the caller's transaction."""
     if not enabled(db, chat):
@@ -469,9 +478,13 @@ def _pending_wake_ineligibility(db, chat, wake, now, *, retired=()):
         return "the wake reservation is no longer pending"
     if now - current["created"] > COALESCE_SECONDS:
         return "the wake reservation expired"
-    newer = db.execute("SELECT state,detail FROM wake_signals WHERE chat=? AND (created,rowid)>(?,?)",
-                       (chat, current["created"], current["rowid"]))
-    # A later reservation supersedes this one unless it definitely stopped before queueing.
+    # A current sender can still skip an unchecked reservation. Older senders
+    # do not record queue checks and their pending rows keep the legacy behavior.
+    newer = db.execute(
+        "SELECT s.state,s.detail FROM wake_signals s LEFT JOIN wake_queue_checks q ON q.wake_id=s.id "
+        "WHERE s.chat=? AND (s.created,s.rowid)>(?,?) "
+        "AND (s.state!='queueing' OR q.wake_id IS NULL OR q.checked_at IS NOT NULL)",
+        (chat, current["created"], current["rowid"]))
     if any(not _stopped_before_queue(row) for row in newer):
         return SUPERSEDED
     if db.execute("SELECT 1 FROM codex_inbox_reads WHERE chat=? AND read_at>=?",
@@ -480,7 +493,13 @@ def _pending_wake_ineligibility(db, chat, wake, now, *, retired=()):
     only_retired = False
     for (requested_to,) in _uncollected_messages(db, wake):
         if route_key(requested_to) not in retired:
-            return None
+            # If an older wake passed its checks after this reservation, its
+            # signal also covers the work that was already waiting here.
+            earlier = db.execute(
+                "SELECT 1 FROM wake_signals s JOIN wake_queue_checks q ON q.wake_id=s.id "
+                "WHERE s.chat=? AND (s.created,s.rowid)<(?,?) AND q.checked_at>=? LIMIT 1",
+                (chat, current["created"], current["rowid"], current["created"])).fetchone()
+            return EARLIER_CHECKED if earlier else None
         only_retired = True
     if only_retired:
         return "only messages addressed to retired routes remained for this wake"
@@ -573,8 +592,7 @@ def resolve_exact_followers(db, chat, refused_wake, refusal, now):
     followup = None
     links = []
     if unseen and reason is None:
-        followup = str(uuid.uuid4())
-        db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,NULL)", (followup, chat, now, "queueing"))
+        followup = _reserve_wake(db, chat, now)
         links.extend((followup, index != 0, ident) for index, ident in enumerate(unseen))
     elif unseen and reason == SUPERSEDED:
         newer = outstanding(db, chat, now)
@@ -630,6 +648,8 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
             reason = _pending_wake_ineligibility(db, chat, wake, now, retired=retired)
             collected = _collected_message_ids(db, wake)
             if reason is None:
+                # Publish the queue decision before another wake checks eligibility.
+                db.execute("UPDATE wake_queue_checks SET checked_at=? WHERE wake_id=?", (now, wake))
                 return None  # Release the transaction before invoking the queue.
             flag = "followup_skipped" if is_followup else "initial_skipped"
             outcome = {**detail, flag: True, "reason": reason}
@@ -696,8 +716,7 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
             if linked.rowcount:
                 db.execute("INSERT INTO wake_joins VALUES (?,?)", (message_id, now))
             return current["id"]
-        wake = str(uuid.uuid4())
-        db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,NULL)", (wake, chat, now, "queueing"))
+        wake = _reserve_wake(db, chat, now)
         db.execute("INSERT INTO message_wakes VALUES (?,?,0)", (message_id, wake))
     followup = complete_wake(db, wake, chat, requested_to=requested_to, root=root)
     if followup is not None:

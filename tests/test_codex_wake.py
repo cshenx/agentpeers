@@ -815,16 +815,21 @@ mcp.serve(actor=sys.argv[2])
         return json.loads(result["content"][0]["text"])
 
     def fixture_send(self, root, ident, to, *, legacy=False, named="", outcome="queued", gates=""):
+        return self.fixture_mcp(root, A, "send_message", fixture_id=ident, legacy=legacy, named=named,
+                                outcome=outcome, gates=gates, to=to, id=ident, message="fixture message",
+                                scope="test only", expects="ack")
+
+    def fixture_mcp(self, root, actor, tool, *, fixture_id="", legacy=False, chat=C, named="",
+                    outcome="queued", gates="", **arguments):
         source, package, version = ROOT, "agentpeers", "0.11.5"
         if legacy:
             source = Path(self.legacy.__file__).resolve().parents[1]
             package, version = "_agentpeers_0114", "0.11.4"
         requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize"},
-                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "send_message",
-                     "arguments": {"to": to, "id": ident, "message": "fixture message", "scope": "test only",
-                                   "expects": "ack"}}}]
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                     "params": {"name": tool, "arguments": arguments}}]
         proc = run_process([sys.executable, "-I", "-B", str(Path(__file__).with_name("codex_wake_fixture.py")),
-                            str(source), package, A, C, ident, named, outcome, gates],
+                            str(source), package, actor, chat, fixture_id, named, outcome, gates],
                            input="".join(json.dumps(request) + "\n" for request in requests),
                            env={"AGENTPEERS_HOME": str(root), "CODEX_HOME": str(root / "codex"),
                                 "CLAUDE_CONFIG_DIR": str(root / "claude")},
@@ -844,6 +849,78 @@ mcp.serve(actor=sys.argv[2])
         while not reached.exists() and not pending.done() and time.monotonic() < deadline:
             time.sleep(0.005)
         self.assertTrue(reached.exists(), pending.result() if pending.done() else f"{gate} gate timed out")
+
+    def test_overlapping_exact_and_named_wakes_queue_once(self):
+        alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
+        cases = (("handoff before queue", codex_wake.COLLECTED), ("handoff after queue", codex_wake.COLLECTED),
+                 ("exact first", codex_wake.EARLIER_CHECKED), ("named first", codex_wake.SUPERSEDED))
+        for scenario, reason in cases:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 patch.object(self, "bridge", bridge), ThreadPoolExecutor(max_workers=2) as workers:
+                root = Path(directory)
+                exact_id, named_id = str(uuid.uuid4()), str(uuid.uuid4())
+                named_first = scenario == "named first"
+                winner, other = (named_id, exact_id) if named_first else (exact_id, named_id)
+                release_winner = root / f"{winner}.release1"
+                release_other = root / f"{other}.release1"
+                release_finalizing = root / f"{winner}.release-finalizing1"
+                codex_wake.turn_on(bridge.db, C)
+                exact = workers.submit(self.fixture_send, root, exact_id, alternate,
+                                       gates="1" if named_first else "1,finalizing1")
+                try:
+                    self.wait_for_fixture_owner(root, exact_id, 1, exact)
+                    self.assertEqual(self.legacy_mcp(C, "inbox", unread=True), [])
+                    named = workers.submit(self.fixture_send, root, named_id, NAME, named=NAME,
+                                           gates="1,finalizing1" if named_first else "1")
+                    self.wait_for_fixture_owner(root, named_id, 1, named)
+                    exact_wake, named_wake = (bridge.get(ident)["wake"] for ident in (exact_id, named_id))
+                    self.assertEqual((exact_wake["state"], named_wake["state"]), ("queueing", "queueing"))
+                    self.assertNotEqual(exact_wake["id"], named_wake["id"])
+
+                    def check_name_inbox():
+                        rows = self.fixture_mcp(root, OTHER, "inbox", chat=OTHER, named=NAME, unread=True)
+                        self.assertEqual([row["id"] for row in rows], [named_id])
+                        self.assertIsNone(rows[0]["read_at"])
+
+                    if scenario == "handoff before queue":
+                        check_name_inbox()
+                    release_winner.touch()
+                    winner_job, other_job = (named, exact) if named_first else (exact, named)
+                    self.wait_for_fixture_gate(root, winner, "finalizing1", winner_job)
+                    self.assertEqual(bridge.get(winner)["wake"]["state"], "queueing")
+                    if scenario == "handoff after queue":
+                        check_name_inbox()
+                    release_other.touch()
+                    skipped = other_job.result(timeout=10)
+                finally:
+                    release_winner.touch()
+                    release_other.touch()
+                    release_finalizing.touch()
+
+                queued = winner_job.result(timeout=10)
+                self.assertEqual(queued["wake"]["state"], "queued", queued["wake"])
+                self.assertNotIn(INBOX_SELECTION, queued["delivery_note"])
+                self.assertEqual(skipped["wake"]["state"], "initial_skipped")
+                self.assertEqual(skipped["wake"]["detail"]["reason"], reason)
+                self.assertIs(skipped["wake"]["detail"]["queue_attempted"], False)
+                self.assertEqual(INBOX_SELECTION in skipped["destination_note"], reason == codex_wake.COLLECTED)
+                exact_sent, named_sent = (skipped, queued) if named_first else (queued, skipped)
+                for sent, reserved in ((exact_sent, exact_wake), (named_sent, named_wake)):
+                    self.assertEqual(sent["wake"]["id"], reserved["id"])
+                    self.assertEqual(sent["wake"], bridge.get(sent["id"])["wake"])
+                    self.assertIsNone(sent["read_at"])
+                retry = self.fixture_send(root, exact_id, alternate)
+                self.assertTrue(retry["reused_id"])
+                self.assertEqual(retry["wake"], exact_sent["wake"])
+                legacy = self.fixture_send(root, exact_id, alternate, legacy=True)
+                self.assertTrue(legacy["reused_id"])
+                self.assertEqual(legacy["wake"]["state"], "failed" if named_first else "queued")
+                self.assertEqual(legacy["wake"]["id"], exact_wake["id"])
+                rows = self.fixture_mcp(root, C, "inbox", unread=True)
+                self.assertEqual({row["id"] for row in rows if row["read_at"] is None}, {exact_id, named_id})
+                effects = (root / "queue-effects.jsonl").read_text().splitlines()
+                self.assertEqual([json.loads(line) for line in effects], [[winner, "queue"], [winner, "open"]])
 
     def test_legacy_exact_sender_on_either_side_of_named_wake_skip(self):
         replacement = [{"id": OTHER, "runtime": "codex", "name_address": NAME, "surface": "shared-server"}]
