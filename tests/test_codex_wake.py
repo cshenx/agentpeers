@@ -2009,7 +2009,7 @@ class Concurrency(Base):
                     for field in ("delivery_note", "destination_note"):
                         if collect:
                             self.assertIn("inbox check selected this message for its response", receipt[field])
-                    self.assertIn("Client receipt is unconfirmed", receipt[field])
+                            self.assertIn("Client receipt is unconfirmed", receipt[field])
                             self.assertIn("Acknowledgment is still pending.", receipt[field])
                             self.assertNotIn("to collect", receipt[field])
                             self.assertNotIn("can collect", receipt[field])
