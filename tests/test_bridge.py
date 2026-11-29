@@ -104,7 +104,7 @@ class BridgeJourney(unittest.TestCase):
     def test_receiver_is_read_before_reply_transport_runs(self):
         with patch.object(native, "claude_sessions", return_value=[]):
             message = self.bridge.send(C, A, "hello", SCOPE)
-        def inspect(*args):
+        def inspect(*args, before_effect=None):
             self.assertIsNotNone(self.bridge.get(message["id"])["read_at"])
             raise native.Unconfirmed("lost reply confirmation")
         with patch.object(native, "send_codex") as transport:

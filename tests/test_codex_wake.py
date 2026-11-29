@@ -68,7 +68,7 @@ class Base(unittest.TestCase):
         os.environ.pop("AGENTPEERS_WAKE", None)
         os.environ.pop("PEERBRIDGE_WAKE", None)
         self.bridge = Bridge()
-        self.patches = [patch.object(native, "send_codex", side_effect=lambda *a: (_ for _ in ()).throw(no_route())),
+        self.patches = [patch.object(native, "send_codex", side_effect=no_route()),
                         patch.object(native, "codex_sessions", return_value=[]),
                         patch.object(native, "receive_route", return_value={"session_id": A, "status": "available"}),
                         patch.object(codex_wake.platform, "system", return_value="Darwin"),
@@ -216,6 +216,55 @@ class WakeOnSend(Base):
     def setUp(self):
         super().setUp()
         codex_wake.turn_on(self.bridge.db, C, None)
+
+    def set_retirement_registry(self, settings):
+        registry = Path(self.folder.name) / "retired-routes.json"
+        registry.write_text(json.dumps(settings))
+        registry.chmod(0o600)
+
+    def test_already_retired_chat_with_stored_wake_on_cannot_queue(self):
+        self.set_retirement_registry([{"retired": C, "replacement": OTHER}])
+        self.assertTrue(codex_wake.enabled(self.bridge.db, C))
+        fake = Fake()
+        with self.assertRaisesRegex(ValueError, "is retired"):
+            self.send(fake)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(self.bridge.inbox(C), [])
+        self.assertEqual(self.bridge.db.execute("SELECT count(*) FROM wake_signals").fetchone()[0], 0)
+
+    def test_fresh_roster_check_blocks_queue_after_ownership_check(self):
+        root = Path(self.folder.name)
+        roster = root / "roster.json"
+        self.set_retirement_registry({"roster_file": str(roster)})
+        cases = [
+            (json.dumps([{"retired": C, "replacement": OTHER}]), "refused_retired"),
+            ("{", "refused_retirement_unverified"),
+        ]
+        for contents, state in cases:
+            with self.subTest(state=state):
+                roster.write_text("[]")
+                update = root / "next.json"
+                update.write_text(contents)
+
+                def owner(ident):
+                    update.replace(roster)
+                    return {"app": APP}
+
+                fake = Fake()
+                with patch.object(codex_wake, "ownership", side_effect=owner):
+                    message = self.send(fake)
+                self.assertEqual(fake.calls, [])
+                self.assertEqual(message["wake"]["state"], state)
+                self.assertFalse(message["wake"]["detail"]["queue_attempted"])
+                self.assertFalse(message["wake"]["detail"]["link_attempted"])
+                self.assertTrue(message["mailbox_available"])
+                self.assertTrue(codex_wake.enabled(self.bridge.db, C))
+
+        roster.write_text("[]")
+        fake = Fake()
+        active = self.send(fake)
+        self.assertEqual(active["wake"]["state"], "queued")
+        self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
 
     def test_saves_then_queues_the_constant_then_opens_the_link(self):
         fake = Fake()
@@ -413,7 +462,8 @@ class Ownership(Base):
         self.rollout.parent.mkdir(parents=True)
         self.rollout.write_text("{}\n")
         self.more = [patch.dict(os.environ, {"CODEX_HOME": self.codex.name}),
-                     patch.object(native, "codex_desktop_app", return_value={"path": APP, "version": "26.1117.31558"})]
+                     patch.object(native, "codex_desktop_app", return_value={"path": APP, "version": "26.1117.31558"}),
+                     patch.object(codex_wake.os, "getpid", return_value=100)]
         for item in self.more:
             item.start()
         # pid -> (parent, executable). 300-302 is the app's own chain, as observed on a test machine.
@@ -422,7 +472,7 @@ class Ownership(Base):
                       302: (1, APP + "/Contents/MacOS/ChatGPT"),
                       400: (401, "/opt/homebrew/bin/codex"), 401: (402, "/bin/zsh"), 402: (1, "/Applications/Ghostty.app/Contents/MacOS/ghostty"),
                       500: (401, APP + "/Contents/Resources/codex-cli/bin/codex")}
-        self.holders, self.lsof, self.listing = ["300"], None, ["1 /sbin/launchd"]
+        self.holders, self.lsof, self.listing = ["300"], None, ["1 0 /sbin/launchd"]
 
     def tearDown(self):
         for item in self.more:
@@ -437,7 +487,7 @@ class Ownership(Base):
                 raise self.lsof
             code, out, err = self.lsof or ((0, "\n".join(self.holders) + "\n", "") if self.holders else (1, "", ""))
             return subprocess.CompletedProcess(argv, code, out, err)
-        if argv[:2] == ["/bin/ps", "-axo"]:
+        if argv == ["/bin/ps", "-axo", "pid=,ppid=,command="]:
             return subprocess.CompletedProcess(argv, 0, "\n".join(self.listing) + "\n", "")
         if argv[:3] == ["/bin/ps", "-o", "ppid=,comm="]:
             row = self.table.get(int(argv[-1]))
@@ -465,8 +515,73 @@ class Ownership(Base):
         self.holders = ["500"]  # The app's bundled CLI, started from a terminal.
         self.refused("refused_owner", "outside the desktop app")
         self.holders = []
-        self.listing = ["1 /sbin/launchd", "400 codex resume " + IDENT]  # Named but not yet holding the file.
+        self.listing.append("400 401 codex resume " + IDENT)  # Named but not yet holding the file.
         self.refused("refused_owner", "process 400")
+
+    def sender_shell(self, parent=101):
+        command = "agentpeers send --to " + C + " --scope fixture --message fixture"
+        self.listing.extend([f"100 {parent} " + command, "101 1 /bin/zsh -c " + command])
+        self.table[101] = (1, "/bin/zsh")
+        # The listing sees the parent link, but a separate lookup of PID 100 fails.
+        self.holders = []
+        return command
+
+    def test_sender_shell_from_the_same_listing_can_queue_a_wake(self):
+        self.sender_shell()
+        codex_wake.turn_on(self.bridge.db, C, None)
+        fake = Fake()
+
+        def run(argv, **kwargs):
+            if argv[0] in ("/usr/sbin/lsof", "/bin/ps"):
+                return self.run_fake(argv, **kwargs)
+            return fake(argv, **kwargs)
+
+        message = self.send(run)
+        self.assertEqual(message["wake"]["state"], "queued", message["wake"])
+        self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+
+    def test_sender_shell_that_holds_the_rollout_is_refused(self):
+        self.sender_shell()
+        self.holders = ["101"]
+        self.refused("refused_owner", "process 101 (/bin/zsh)")
+
+    def test_codex_ancestor_naming_the_chat_without_a_handle_is_refused(self):
+        self.sender_shell()
+        self.listing[-1] = "101 1 /opt/homebrew/bin/codex resume " + IDENT
+        self.table[101] = (1, "/opt/homebrew/bin/codex")
+        self.refused("refused_owner", "process 101 (/opt/homebrew/bin/codex)")
+
+    def test_sender_shell_with_changed_parent_is_refused(self):
+        self.sender_shell()
+        self.table[101] = (401, "/bin/zsh")
+        self.refused("refused_owner", "process 101 (/bin/zsh)")
+
+    def test_unrelated_shell_with_identical_send_command_is_refused(self):
+        command = self.sender_shell()
+        self.listing.append("401 402 /bin/zsh -c " + command)
+        self.refused("refused_owner", "process 401 (/bin/zsh)")
+
+    def test_shell_with_missing_ancestry_link_is_refused(self):
+        self.sender_shell(parent=102)
+        self.refused("refused_owner", "process 101 (/bin/zsh)")
+
+    def test_untraceable_process_naming_the_chat_is_uncertain(self):
+        self.sender_shell()
+        self.listing.append("999 1 codex resume " + IDENT)
+        self.refused("refused_uncertain", "could not trace process 999")
+
+    def test_ambiguous_process_list_refuses(self):
+        self.sender_shell()
+        for row, reason in (("100 ? python3", "unreadable row"),
+                            ("100 102 python3", "repeated process id")):
+            with self.subTest(row=row):
+                self.listing.append(row)
+                self.refused("refused_uncertain", reason)
+                self.listing.pop()
+
+    def test_cyclic_sender_ancestry_is_uncertain(self):
+        self.sender_shell(parent=100)
+        self.refused("refused_uncertain", "process ancestry contains a cycle")
 
     def test_doubt_refuses(self):
         self.holders = ["999"]  # Cannot be traced.
