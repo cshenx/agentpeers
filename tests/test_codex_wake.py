@@ -1028,6 +1028,61 @@ mcp.serve(actor=sys.argv[2])
                 effects = (root / "queue-effects.jsonl").read_text().splitlines()
                 self.assertEqual([json.loads(line) for line in effects], [[winner, "queue"], [winner, "open"]])
 
+    def test_inbox_between_eligibility_and_launch_uses_one_wake(self):
+        alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
+        cases = ((False, False, "queued"), (False, True, "queued"), (True, False, "queued"),
+                 (False, False, "queue rejection"), (True, False, "missing binary"))
+        for legacy_sender, current_reader, outcome in cases:
+            with self.subTest(legacy_sender=legacy_sender, current_reader=current_reader, outcome=outcome), \
+                 tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 ThreadPoolExecutor(max_workers=2) as workers:
+                root = Path(directory)
+                older_id, newer_id = str(uuid.uuid4()), str(uuid.uuid4())
+                release_older = root / f"{older_id}.release-prelaunch"
+                release_newer = root / f"{newer_id}.release-prelaunch"
+                effects_file = root / "queue-effects.jsonl"
+                codex_wake.turn_on(bridge.db, C)
+                older = workers.submit(self.fixture_send, root, older_id, alternate,
+                                       gates="prelaunch,real-queue,waiting")
+                try:
+                    self.wait_for_fixture_gate(root, older_id, "prelaunch", older)
+                    inbox = self.fixture_mcp(root, C, "inbox", legacy=not current_reader, unread=True)
+                    self.assertEqual([row["id"] for row in inbox], [older_id] if current_reader else [])
+                    newer = workers.submit(self.fixture_send, root, newer_id, C, legacy=legacy_sender,
+                                           gates="prelaunch,real-queue", outcome=outcome)
+                    self.wait_for_fixture_gate(root, newer_id, "prelaunch", newer)
+                    self.assertNotEqual(bridge.get(older_id)["wake"]["id"], bridge.get(newer_id)["wake"]["id"])
+                    self.assertFalse(effects_file.exists())
+
+                    release_older.touch()
+                    if current_reader:
+                        older.result(timeout=10)
+                    else:
+                        self.wait_for_fixture_gate(root, older_id, "waiting", older)
+                    self.assertFalse(effects_file.exists())
+                finally:
+                    release_older.touch()
+                    release_newer.touch()
+
+                old_wake = older.result(timeout=10)["wake"]
+                new_wake = newer.result(timeout=10)["wake"]
+                if outcome == "queued":
+                    self.assertEqual(old_wake["state"], "initial_skipped")
+                    self.assertEqual(old_wake["detail"]["reason"],
+                                     codex_wake.COLLECTED if current_reader else codex_wake.SUPERSEDED)
+                    self.assertIs(old_wake["detail"]["queue_attempted"], False)
+                    self.assertEqual(new_wake["state"], "queued")
+                    expected = [[newer_id, "queue"], [newer_id, "open"]]
+                else:
+                    self.assertEqual(new_wake["state"], "failed")
+                    self.assertEqual(old_wake["state"], "queued")
+                    expected = ([[newer_id, "queue"]] if outcome == "queue rejection" else [])
+                    expected.extend([[older_id, "queue"], [older_id, "open"]])
+                self.assertEqual([json.loads(line) for line in effects_file.read_text().splitlines()], expected)
+                for ident in (older_id, newer_id):
+                    self.assertIsNone(bridge.get(ident)["read_at"])
+
     def test_later_send_recovers_a_dead_sender_only_with_prelaunch_evidence(self):
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
         cases = (("kill at ownership", "owner1", False, True),

@@ -30,6 +30,7 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
     gates = gates.split(",")
     owners = 0
     run_command = subprocess.run
+    binary = root / f"{message_id}.codex" if "real-queue" in gates else Path("/fixture/codex")
 
     def ownership(ident):
         nonlocal owners
@@ -57,6 +58,10 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
             argv = [*argv[:3], __file__, "--preclaim", message_id, *argv[3:]]
         if argv[0] in (sys.executable, "/bin/ps"):
             return run_command(argv, **kwargs)
+        if "real-queue" in gates and argv[0] == str(binary):
+            if "prelaunch" in gates:
+                hold("prelaunch", "release-prelaunch")
+            return run_command(argv, **kwargs)
         if argv[0] == "/usr/bin/open" and "opening" in gates:
             hold(root, message_id, "opening", "release-opening")
             if outcome == "kill after launch":
@@ -79,7 +84,16 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
     native.receive_route = lambda sender: {"session_id": sender, "status": "available"}
     native.send_codex = no_route
     wake.platform.system = lambda: "Darwin"
-    wake.queue_binary = lambda: "/fixture/codex"
+    if "real-queue" in gates and outcome != "missing binary":
+        effect = shlex.quote(json.dumps([message_id, "queue"]))
+        effects = shlex.quote(str(root / "queue-effects.jsonl"))
+        confirmation = shlex.quote(f"Queued message {message_id}")
+        ending = {"unconfirmed queue": "", "queue rejection": "exit 2\n", "queue killed": "kill -KILL $$\n",
+                  "queue error with confirmation": f"printf '%s\\n' {confirmation} >&2\nexit 2\n"}
+        binary.write_text(f"#!/bin/sh\nprintf '%s\\n' {effect} >> {effects}\n"
+                          + ending.get(outcome, f"printf '%s\\n' {confirmation}\n"))
+        binary.chmod(0o700)
+    wake.queue_binary = lambda: str(binary)
     wake.ownership = ownership
     wake.subprocess.run = command
     run_wake = wake.run_wake
@@ -101,18 +115,6 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
                 (root / f"{message_id}.waiting").touch()
             wait_for_queue(db, ident, deadline)
 
-        if "real-queue" in gates:
-            binary = root / f"{message_id}.codex"
-            if outcome != "missing binary":
-                effect = shlex.quote(json.dumps([message_id, "queue"]))
-                effects = shlex.quote(str(root / "queue-effects.jsonl"))
-                confirmation = shlex.quote(f"Queued message {message_id}")
-                ending = {"unconfirmed queue": "", "queue rejection": "exit 2\n", "queue killed": "kill -KILL $$\n",
-                          "queue error with confirmation": f"printf '%s\\n' {confirmation} >&2\nexit 2\n"}
-                binary.write_text(f"#!/bin/sh\nprintf '%s\\n' {effect} >> {effects}\n"
-                                  + ending.get(outcome, f"printf '%s\\n' {confirmation}\n"))
-                binary.chmod(0o700)
-            wake.queue_binary = lambda: str(binary)
         wake._launch_queue = launch
         wake._wait_for_queue = wait
 

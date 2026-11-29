@@ -7,6 +7,7 @@ import sqlite3
 import sys
 
 WAKE_DISABLED = "wake was turned off before queueing"
+RECHECK_ELIGIBILITY = 75
 
 
 def main(path, wake):
@@ -25,6 +26,24 @@ def main(path, wake):
         if not opt_in[0]:
             db.execute("UPDATE wake_queue_launches SET error=? WHERE wake_id=?", (WAKE_DISABLED, wake))
             return 1
+        reservation = db.execute(
+            "SELECT s.chat,s.created,s.rowid,q.checked_at FROM wake_queue_launches l "
+            "JOIN wake_queue_checks q ON q.wake_id=l.wake_id JOIN wake_signals s ON s.id=l.wake_id "
+            "WHERE l.wake_id=? AND l.started=0 AND s.state='queueing' AND q.checked_at IS NOT NULL",
+            (wake,)).fetchone()
+        if reservation is None:
+            return 1
+        chat, created, rowid, checked_at = reservation
+        # A read can close sharing while this sender is between its check and
+        # this claim. Let the sender resolve any newer reservation (even a
+        # legacy one) or newly confirmed collection before attempting a queue.
+        changed = db.execute(
+            "SELECT 1 FROM wake_signals WHERE chat=? AND created>=? AND (created,rowid)>(?,?) "
+            "UNION ALL SELECT 1 FROM codex_inbox_reads WHERE chat=? AND read_at>=? LIMIT 1",
+            (chat, checked_at, created, rowid, chat, created)).fetchone()
+        if changed:
+            return RECHECK_ELIGIBILITY
+
         db.execute("UPDATE wake_queue_launches SET started=1 WHERE wake_id=?", (wake,))
     try:
         os.execvp(command[0], command)

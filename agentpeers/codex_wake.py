@@ -24,7 +24,7 @@ import time
 import uuid
 
 from . import native
-from ._wake_queue import WAKE_DISABLED
+from ._wake_queue import WAKE_DISABLED, RECHECK_ELIGIBILITY
 from .addressing import codex_session_key
 from .config import setting, connection, connection_env
 from .retirement import retired_routes, route_key
@@ -601,6 +601,10 @@ class _QueueLaunchError(OSError):
     pass
 
 
+class _QueueEligibilityChanged(Exception):
+    pass
+
+
 def _launch_queue(db, root, wake, command, env):
     launcher = Path(__file__).with_name("_wake_queue.py").resolve()
     try:
@@ -617,6 +621,8 @@ def _launch_queue(db, root, wake, command, env):
         launch = db.execute("SELECT started,error FROM wake_queue_launches WHERE wake_id=?", (wake,)).fetchone()
         if launch is not None and launch["error"]:
             raise _QueueLaunchError(launch["error"])
+        if launch is not None and not launch["started"] and result.returncode == RECHECK_ELIGIBILITY:
+            raise _QueueEligibilityChanged
         if launch is None or not launch["started"]:
             raise _QueueLaunchError("Could not start the Codex queue launcher")
     return result
@@ -649,21 +655,27 @@ def run_wake(chat, *, requested_to, root, queue, check_eligibility):
     if route_key(requested_to) in retired:
         return "refused_retired", {**detail, "reason": "The destination chat is retired.",
                                    "retired_name_only": True}
-    try:
-        skipped = check_eligibility(retired, detail)
-    except sqlite3.Error as exc:
-        return "failed", {**detail, "reason": "Could not verify wake eligibility: " + str(exc)}
-    if skipped is not None:
-        return "failed", skipped
+    command = [binary, "queue", "--thread", ident, "--message", WAKE_TEXT]
+    while True:
+        try:
+            skipped = check_eligibility(retired, detail)
+        except sqlite3.Error as exc:
+            return "failed", {**detail, "reason": "Could not verify wake eligibility: " + str(exc)}
+        if skipped is not None:
+            return "failed", skipped
+        try:
+            result = queue(command, env)
+        except _QueueEligibilityChanged:
+            continue  # The child did not claim or execute the queue.
+        except FileNotFoundError as exc:
+            return "failed", {**detail, "codex": binary, "reason": "Codex CLI not found: " + str(exc)}
+        except _QueueLaunchError as exc:
+            return "failed", {**detail, "codex": binary, "reason": str(exc)}
+        except (OSError, subprocess.SubprocessError) as exc:
+            return "uncertain", {**detail, "queue_attempted": True, "codex": binary,
+                                 "reason": "codex queue outcome unknown: " + str(exc)}
+        break
     detail.update(queue_attempted=True, codex=binary)
-    try:
-        result = queue([binary, "queue", "--thread", ident, "--message", WAKE_TEXT], env)
-    except FileNotFoundError as exc:
-        return "failed", {**detail, "queue_attempted": False, "reason": "Codex CLI not found: " + str(exc)}
-    except _QueueLaunchError as exc:
-        return "failed", {**detail, "queue_attempted": False, "reason": str(exc)}
-    except (OSError, subprocess.SubprocessError) as exc:
-        return "uncertain", {**detail, "reason": "codex queue outcome unknown: " + str(exc)}
     detail["queue_returned_at"] = time.time()
     output = ((result.stdout or "") + (result.stderr or "")).strip()[:500]
     detail["queue_output"] = output
