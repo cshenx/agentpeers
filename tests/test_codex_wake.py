@@ -1955,7 +1955,7 @@ class Concurrency(Base):
                     self.assertIsNone(follower["read_at"])
                     self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
                 else:
-                    self.assert_initial_wake_receipt(sent, codex_wake.COLLECTED)
+                    self.assert_initial_wake_receipt(sent, codex_wake.COLLECTED, collected=True)
                     self.assertEqual(fake.calls, [])
                 selected = bridge.db.execute("SELECT message_id FROM inbox_collections")
                 self.assertEqual({row[0] for row in selected}, {sent["id"], own["id"]})
