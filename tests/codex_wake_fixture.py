@@ -184,6 +184,7 @@ if __name__ == "__main__":
             execvp = os.execvp
 
             def gated_execvp(*args):
+                (Path.cwd() / f"{message_id}.launcher-pid").write_text(str(os.getpid()))
                 hold(Path.cwd(), message_id, point, f"release-{point}")
                 execvp(*args)
 

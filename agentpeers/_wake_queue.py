@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import time
 
 WAKE_DISABLED = "wake was turned off before queueing"
 RECHECK_ELIGIBILITY = 75
@@ -14,8 +15,11 @@ LOCK_UNAVAILABLE = "Could not lock the Codex queue launcher"
 
 
 @contextmanager
-def pre_exec_lock(path, rowid, *, create=False, wait=False):
-    """Yield True for an acquired lock, False for contention, or None if unavailable."""
+def pre_exec_lock(path, rowid, *, create=False, deadline=None):
+    """Yield True for an acquired lock, False for contention, or None if unavailable.
+
+    With a monotonic deadline, retry only on contention.
+    """
     flags = os.O_WRONLY | os.O_NOFOLLOW
     if create:
         flags |= os.O_CREAT
@@ -27,13 +31,21 @@ def pre_exec_lock(path, rowid, *, create=False, wait=False):
     with os.fdopen(fd, "wb"):
         # Each reservation uses one byte beyond EOF. The non-inheritable fd
         # releases the child's lock on exec, even if the CLI has yet to return.
-        try:
-            operation = fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB
-            fcntl.lockf(fd, operation, 1, rowid)
-        except OSError as exc:
-            yield False if exc.errno in (errno.EACCES, errno.EAGAIN) else None
-        else:
-            yield True
+        while True:
+            try:
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, rowid)
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    yield None
+                    return
+                remaining = deadline - time.monotonic() if deadline is not None else 0
+                if remaining <= 0:
+                    yield False
+                    return
+                time.sleep(min(0.05, remaining))
+            else:
+                yield True
+                return
 
 
 def claim(path, wake, locks):

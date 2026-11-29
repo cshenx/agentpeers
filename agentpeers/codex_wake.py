@@ -55,6 +55,7 @@ COALESCE_SECONDS = 3600
 QUEUE_OUTCOME_WAIT = 60
 # 0.11.4 has no sender or launch claim to distinguish progress from abandonment.
 UNTRACKED_QUEUE_OUTCOME_WAIT = 2
+QUEUE_COMMAND_TIMEOUT = 20
 OUTSTANDING = ("queueing", "queued", "uncertain")
 PRE_QUEUE_TERMINAL = ("failed", "refused_owner", "refused_uncertain", "refused_retired", "refused_retirement_unverified")
 INBOX_COLLECTED_BEFORE_RESERVATION = "inbox_collected_before_reservation"
@@ -199,11 +200,15 @@ def turn_off(db, chat=None, by=None, everything=False):
                              (chat,) if chat else ()).fetchall()
     if claimed:
         path = db.execute("SELECT file FROM pragma_database_list WHERE name='main'").fetchone()[0]
-        # Let claims that won the race reach exec or exit before reporting off.
-        # Drop the SQLite write lock first, so launch errors and other chats can proceed.
+        # Wait outside the write transaction, with one deadline for all claims.
+        # The launcher can outlive the sender that would normally reap it.
+        deadline = time.monotonic() + QUEUE_COMMAND_TIMEOUT
         for (rowid,) in claimed:
-            with pre_exec_lock(path, rowid, wait=True) as acquired:
-                if not acquired:
+            with pre_exec_lock(path, rowid, deadline=deadline) as acquired:
+                if acquired is False:
+                    raise TimeoutError("Wake is off in the message store, but timed out waiting for a claimed Codex "
+                                       "launcher to enter the queue command or exit. It may still start the queue command.")
+                if acquired is None:
                     raise OSError("Wake is off in the message store, but a claimed Codex launch could not be synchronized")
     return status(db, chat)
 
@@ -718,7 +723,8 @@ def _launch_queue(db, root, wake, command, env):
     launcher = Path(__file__).with_name("_wake_queue.py").resolve()
     try:
         result = subprocess.run([sys.executable, "-I", "-B", str(launcher), str(root / "messages.sqlite3"), wake],
-                                input=json.dumps(command), capture_output=True, text=True, timeout=20, env=env)
+                                input=json.dumps(command), capture_output=True, text=True,
+                                timeout=QUEUE_COMMAND_TIMEOUT, env=env)
     except subprocess.TimeoutExpired as exc:
         # subprocess.run reaps the child before raising. It cannot exec without a committed claim.
         launch = db.execute("SELECT started FROM wake_queue_launches WHERE wake_id=?", (wake,)).fetchone()

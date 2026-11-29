@@ -438,6 +438,59 @@ class OptIn(Base):
                     self.assertEqual(saved["wake"], bridge.get(ident)["wake"])
                     self.assertEqual([action for message, action in calls if message == ident], ["queue", "open"])
 
+    def test_cli_opt_out_times_out_for_suspended_launcher_after_sender_dies(self):
+        root = self.bridge.root
+        ident = str(uuid.uuid4())
+        codex_wake.turn_on(self.bridge.db, C)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            pending = worker.submit(self.fixture_send, root, ident, C, gates="real-queue,postclaim")
+            self.wait_for_fixture_gate(root, ident, "postclaim", pending)
+            launcher = int((root / f"{ident}.launcher-pid").read_text())
+            try:
+                wake = self.bridge.get(ident)["wake"]
+                sender, started, rowid = self.bridge.db.execute(
+                    "SELECT l.sender_pid,l.started,s.rowid FROM wake_queue_launches l "
+                    "JOIN wake_signals s ON s.id=l.wake_id WHERE l.wake_id=?", (wake["id"],)).fetchone()
+                self.assertEqual(started, 1)
+                os.kill(launcher, signal.SIGSTOP)
+                os.kill(sender, signal.SIGKILL)
+                with self.assertRaises(subprocess.CalledProcessError) as killed:
+                    pending.result(timeout=5)
+                self.assertEqual(killed.exception.returncode, -signal.SIGKILL)
+
+                off = run_process([sys.executable, "-B", "-m", "agentpeers", "wake", "off", "--all"],
+                                  env={"AGENTPEERS_HOME": str(root), "CLAUDE_CONFIG_DIR": str(root / "claude")},
+                                  cwd=ROOT, text=True, capture_output=True, timeout=25)
+                self.assertEqual(off.returncode, 1, (off.stdout, off.stderr))
+                self.assertEqual(off.stdout, "")
+                error = json.loads(off.stderr)["error"]
+                self.assertIn("Wake is off in the message store", error)
+                self.assertIn("timed out waiting for a claimed Codex launcher", error)
+                self.assertIn("may still start the queue command", error)
+                self.assertFalse(codex_wake.recorded_on(self.bridge.db, C))
+                with codex_wake.pre_exec_lock(root / "messages.sqlite3", rowid) as acquired:
+                    self.assertIs(acquired, False)
+                fresh = self.fixture_send(root, str(uuid.uuid4()), C, gates="real-queue")
+                self.assertIsNone(fresh["wake"])
+                self.assertIsNone(fresh["read_at"])
+                effects = root / "queue-effects.jsonl"
+                self.assertFalse(effects.exists())
+
+                (root / f"{ident}.release-postclaim").touch()
+                os.kill(launcher, signal.SIGCONT)
+                launcher = None
+                deadline = time.monotonic() + 5
+                while (not effects.exists() or not effects.stat().st_size) and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                self.assertEqual([json.loads(line) for line in effects.read_text().splitlines()], [[ident, "queue"]])
+                self.assertEqual(self.bridge.get(ident)["wake"], wake)
+            finally:
+                if launcher is not None:
+                    try:
+                        os.kill(launcher, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
     def test_launcher_refuses_to_queue_without_its_pre_exec_lock(self):
         root = self.bridge.root
         codex_wake.turn_on(self.bridge.db, C)
