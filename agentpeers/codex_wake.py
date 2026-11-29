@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import sqlite3
 import subprocess
 import time
 import uuid
@@ -391,8 +392,22 @@ def ownership(ident):
     return {"app": app["path"], "rollout_held_by_app": [int(p) for p in holders], "app_processes": owners}
 
 
-def run_wake(chat, *, requested_to, root, before_queue=None):
-    """Check ownership, retirement and any follow-up eligibility before queueing. Never retry.
+def _initial_wake_ineligibility(db, chat, wake):
+    try:
+        with db:
+            db.execute("BEGIN")  # Release the read snapshot before running Codex.
+            if not enabled(db, chat):
+                return "Wake was turned off before queueing."
+            current = outstanding(db, chat, time.time())
+            if current is None or current["id"] != wake or current["state"] != "queueing":
+                return "The reserved wake is no longer eligible."
+    except sqlite3.Error as exc:
+        return "Could not verify wake eligibility: " + str(exc)
+    return None
+
+
+def run_wake(chat, *, requested_to, root, before_queue=None, check_initial_eligibility=None):
+    """Check the route and wake eligibility before queueing. Never retry.
 
     Every refusal happens before the queue. Nothing runs between the queue and
     the link: the queued signal is already runnable by whatever holds the chat,
@@ -421,6 +436,10 @@ def run_wake(chat, *, requested_to, root, before_queue=None):
     if before_queue is not None and not before_queue():
         # Older clients need a known terminal state to format the receipt.
         return "failed", {**detail, "followup_skipped": True, "reason": "The follow-up is no longer eligible."}
+    if check_initial_eligibility is not None:
+        reason = check_initial_eligibility()
+        if reason is not None:
+            return "failed", {**detail, "reason": reason}
     detail.update(queue_attempted=True, codex=binary)
     try:
         result = subprocess.run([binary, "queue", "--thread", ident, "--message", WAKE_TEXT],
@@ -478,7 +497,7 @@ def reserve_exact_followup(db, chat, refused_wake, now):
     return wake
 
 
-def complete_wake(db, wake, chat, *, requested_to, root, recheck_eligibility=False):
+def complete_wake(db, wake, chat, *, requested_to, root, recheck_eligibility=False, check_initial_eligibility=None):
     def eligible():
         # Release the mailbox snapshot before calling the external queue.
         with db:
@@ -487,7 +506,8 @@ def complete_wake(db, wake, chat, *, requested_to, root, recheck_eligibility=Fal
 
     try:
         state, detail = run_wake(chat, requested_to=requested_to, root=root,
-                                 before_queue=eligible if recheck_eligibility else None)
+                                 before_queue=eligible if recheck_eligibility else None,
+                                 check_initial_eligibility=check_initial_eligibility)
     except Exception as exc:  # Never let a wake failure change the stored message.
         state, detail = "uncertain", {"reason": "wake outcome unknown: " + str(exc)}
     recover_exact = (state == "refused_retired" and detail.get("retired_name_only")
@@ -523,7 +543,8 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
         wake = str(uuid.uuid4())
         db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,NULL)", (wake, chat, now, "queueing"))
         db.execute("INSERT INTO message_wakes VALUES (?,?,0)", (message_id, wake))
-    followup = complete_wake(db, wake, chat, requested_to=requested_to, root=root)
+    followup = complete_wake(db, wake, chat, requested_to=requested_to, root=root,
+                             check_initial_eligibility=lambda: _initial_wake_ineligibility(db, chat, wake))
     if followup is not None:
         # Only the owner of the refused wake can reserve this attempt. It uses
         # the exact chat ID and checks current eligibility after ownership and retirement.

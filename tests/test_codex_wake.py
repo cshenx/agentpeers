@@ -1152,6 +1152,100 @@ class Concurrency(Base):
         super().setUp()
         codex_wake.turn_on(self.bridge.db, C, None)
 
+    def send_with_pending_initial_wake(self, fake, during_ownership):
+        entered, resume = threading.Event(), threading.Event()
+        message_id = str(uuid.uuid4())
+
+        def owner(ident):
+            if not entered.is_set():
+                entered.set()
+                if not resume.wait(10):
+                    raise AssertionError("pending initial wake fixture did not resume")
+            return {"app": APP}
+
+        def send():
+            with Bridge() as bridge:
+                return bridge.send(A, C, "first exact send", "test only", expects="ack", ident=message_id)
+
+        with patch.object(codex_wake, "ownership", side_effect=owner), \
+             patch.object(codex_wake.subprocess, "run", side_effect=fake), \
+             ThreadPoolExecutor(max_workers=1) as worker:
+            pending = worker.submit(send)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.bridge.get(message_id)["wake"]["state"], "queueing")
+                self.assertEqual(fake.calls, [])
+                during_ownership(message_id)
+            finally:
+                resume.set()
+            return pending.result(timeout=10)
+
+    def assert_initial_wake_stops(self, change, *, acknowledged=False):
+        fake = Fake()
+        message = self.send_with_pending_initial_wake(fake, change)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(message["wake"]["state"], "failed")
+        self.assertFalse(message["wake"]["detail"]["queue_attempted"])
+        self.assertFalse(message["wake"]["detail"]["link_attempted"])
+        self.assertEqual(message["read_at"] is not None, acknowledged)
+        self.assertTrue(message["mailbox_available"])
+
+        codex_wake.turn_on(self.bridge.db, C)
+        reused = self.send(fake, "first exact send", ident=message["id"])
+        self.assertTrue(reused["reused_id"])
+        self.assertEqual(reused["wake"], message["wake"])
+        self.assertEqual(fake.calls, [])
+
+    def test_initial_wake_stops_after_inbox_collection(self):
+        def collect(message_id):
+            self.assertIn(message_id, {row["id"] for row in self.bridge.inbox(C, unread=True)})
+
+        self.assert_initial_wake_stops(collect)
+
+    def test_initial_wake_stops_after_acknowledgment(self):
+        def acknowledge(message_id):
+            self.assertIsNotNone(self.bridge.ack(message_id, C)["read_at"])
+
+        self.assert_initial_wake_stops(acknowledge, acknowledged=True)
+
+    def test_initial_wake_stops_after_chat_opt_out(self):
+        self.assert_initial_wake_stops(lambda _: codex_wake.turn_off(self.bridge.db, C, C))
+
+    def test_initial_wake_stops_after_global_opt_out(self):
+        self.assert_initial_wake_stops(lambda _: codex_wake.turn_off(self.bridge.db, everything=True))
+
+    def test_new_wake_supersedes_initial_wake_during_ownership(self):
+        fake, newer = Fake(), []
+
+        def collect_and_send(message_id):
+            self.assertIn(message_id, {row["id"] for row in self.bridge.inbox(C, unread=True)})
+            newer.append(self.send(fake, "new wake after collection"))
+            self.assertEqual(newer[0]["wake"]["state"], "queued")
+
+        older = self.send_with_pending_initial_wake(fake, collect_and_send)
+        self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+        self.assertNotEqual(older["wake"]["id"], newer[0]["wake"]["id"])
+        self.assertFalse(older["wake"]["detail"]["queue_attempted"])
+        self.assertFalse(older["wake"]["detail"]["link_attempted"])
+        self.assertEqual(self.bridge.get(newer[0]["id"])["wake"], newer[0]["wake"])
+
+    def test_initial_wake_remains_eligible_with_an_unread_coalesced_message(self):
+        fake, coalesced = Fake(), []
+
+        def send_and_acknowledge(message_id):
+            coalesced.append(self.send(fake, "shares the first wake"))
+            self.assertTrue(coalesced[0]["wake"]["coalesced"])
+            self.assertEqual(coalesced[0]["wake"]["state"], "queueing")
+            self.bridge.ack(message_id, C)
+
+        initial = self.send_with_pending_initial_wake(fake, send_and_acknowledge)
+        remaining = self.bridge.get(coalesced[0]["id"])
+        self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+        self.assertEqual(initial["wake"]["state"], "queued")
+        self.assertEqual(initial["wake"]["id"], remaining["wake"]["id"])
+        self.assertEqual(remaining["wake"]["state"], "queued")
+        self.assertIsNone(remaining["read_at"])
+
     def test_exact_sends_share_pending_name_wake_unless_only_the_name_retires(self):
         cases = (
             ("active", Fake(), "queued", "queued", 2),
