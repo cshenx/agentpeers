@@ -257,11 +257,14 @@ EXACT_ROUTE = "codex_session_key(m.recipient)=? AND codex_session_key(mr.request
 
 
 def _uncollected_messages(db, wake):
-    return db.execute("SELECT 1 FROM message_wakes w JOIN messages m ON m.id=w.message_id "
+    # Messages stored before route metadata used the mailbox address directly.
+    return db.execute("SELECT coalesce(mr.requested_to,m.recipient) "
+                      "FROM message_wakes w JOIN messages m ON m.id=w.message_id "
                       "JOIN wake_signals s ON s.id=w.wake_id "
+                      "LEFT JOIN message_routes mr ON mr.message_id=m.id "
                       "LEFT JOIN wake_joins j ON j.message_id=m.id "
                       "LEFT JOIN inbox_reads r ON r.chat=m.recipient "
-                      "WHERE w.wake_id=? AND " + UNCOLLECTED + " LIMIT 1", (wake,))
+                      "WHERE w.wake_id=? AND " + UNCOLLECTED, (wake,))
 
 
 def outstanding(db, chat, now):
@@ -433,7 +436,7 @@ def _stopped_before_queue(row):
     return isinstance(detail, dict) and detail.get("queue_attempted") is False
 
 
-def _pending_wake_ineligibility(db, chat, wake, now):
+def _pending_wake_ineligibility(db, chat, wake, now, *, retired=()):
     """Check the work already attached to a reservation in the caller's transaction."""
     if not enabled(db, chat):
         return "wake was turned off before queueing"
@@ -452,17 +455,22 @@ def _pending_wake_ineligibility(db, chat, wake, now):
     if db.execute("SELECT 1 FROM codex_inbox_reads WHERE chat=? AND read_at>=?",
                   (chat, current["created"])).fetchone():
         return COLLECTED
-    if _uncollected_messages(db, wake).fetchone():
-        return None
+    only_retired = False
+    for (requested_to,) in _uncollected_messages(db, wake):
+        if route_key(requested_to) not in retired:
+            return None
+        only_retired = True
+    if only_retired:
+        return "only messages addressed to retired routes remained for this wake"
     unread = db.execute("SELECT 1 FROM message_wakes w JOIN messages m ON m.id=w.message_id "
                         "WHERE w.wake_id=? AND m.read_at IS NULL LIMIT 1", (wake,)).fetchone()
     return COLLECTED if unread else "no unread messages remained for this wake"
 
 
-def _initial_wake_ineligibility(db, chat, wake):
+def _initial_wake_ineligibility(db, chat, wake, retired):
     with db:
         db.execute("BEGIN")  # Release the read snapshot before running Codex.
-        return _pending_wake_ineligibility(db, chat, wake, time.time())
+        return _pending_wake_ineligibility(db, chat, wake, time.time(), retired=retired)
 
 
 def run_wake(chat, *, requested_to, root, before_queue=None, check_initial_eligibility=None):
@@ -492,12 +500,12 @@ def run_wake(chat, *, requested_to, root, before_queue=None, check_initial_eligi
     if route_key(requested_to) in retired:
         return "refused_retired", {**detail, "reason": "The destination chat is retired.",
                                    "retired_name_only": True}
-    if before_queue is not None and not before_queue():
+    if before_queue is not None and not before_queue(retired):
         # Older clients need a known terminal state to format the receipt.
         return "failed", {**detail, "followup_skipped": True, "reason": FOLLOWUP_INELIGIBLE}
     if check_initial_eligibility is not None:
         try:
-            reason = check_initial_eligibility()
+            reason = check_initial_eligibility(retired)
         except sqlite3.Error as exc:
             return "failed", {**detail, "reason": "Could not verify wake eligibility: " + str(exc)}
         if reason is not None:
@@ -591,11 +599,11 @@ def resolve_exact_followers(db, chat, refused_wake, refusal, now):
 
 
 def complete_wake(db, wake, chat, *, requested_to, root, recheck_eligibility=False, check_initial_eligibility=None):
-    def eligible():
+    def eligible(retired):
         # Release the mailbox snapshot before calling the external queue.
         with db:
             db.execute("BEGIN")
-            return _pending_wake_ineligibility(db, chat, wake, time.time()) is None
+            return _pending_wake_ineligibility(db, chat, wake, time.time(), retired=retired) is None
 
     try:
         state, detail = run_wake(chat, requested_to=requested_to, root=root,
@@ -656,7 +664,7 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
         db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,NULL)", (wake, chat, now, "queueing"))
         db.execute("INSERT INTO message_wakes VALUES (?,?,0)", (message_id, wake))
     followup = complete_wake(db, wake, chat, requested_to=requested_to, root=root,
-                             check_initial_eligibility=lambda: _initial_wake_ineligibility(db, chat, wake))
+                             check_initial_eligibility=lambda retired: _initial_wake_ineligibility(db, chat, wake, retired))
     if followup is not None:
         # Only the owner of the refused wake can reserve this attempt. It uses
         # the exact chat ID and checks current eligibility after ownership and retirement.

@@ -1298,6 +1298,81 @@ mcp.serve(actor=sys.argv[2])
         current = self.bridge.ack(ident, C)
         self.assertEqual((current["read_at"], current["read_by"]), (first["read_at"], alternate))
 
+    def test_reserved_exact_followup_checks_the_requested_routes_of_legacy_followers(self):
+        follower_name = "other-fixture-name"
+        alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
+        cases = (
+            ("retired name only", "skipped", []),
+            ("active name only", "queued", ["queue", "open"]),
+            ("retired name and active exact ID", "queued", ["queue", "open"]),
+            ("unverified registry", "refused_retirement_unverified", []),
+            ("queue timeout", "uncertain", ["queue"]),
+        )
+        for case, state, operations in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 patch.object(self, "bridge", bridge), ThreadPoolExecutor(max_workers=1) as worker:
+                root = Path(directory)
+                lead_id, follower_id = str(uuid.uuid4()), str(uuid.uuid4())
+                release_lead = root / f"{lead_id}.release1"
+                release_followup = root / f"{lead_id}.release2"
+                retired = [{"retired": NAME, "replacement": None}]
+                fake = Fake()
+                codex_wake.turn_on(bridge.db, C)
+                lead = worker.submit(self.fixture_send, root, lead_id, NAME, named=NAME, gates="1,2",
+                                     outcome="queue timeout" if state == "uncertain" else "queued")
+                try:
+                    self.wait_for_fixture_owner(root, lead_id, 1, lead)
+                    exact = self.send(fake)
+                    self.set_retirement_registry(retired)
+                    release_lead.touch()
+                    self.wait_for_fixture_owner(root, lead_id, 2, lead)
+                    followup = bridge.get(exact["id"])["wake"]
+                    self.assertEqual(followup["state"], "queueing")
+                    self.assertNotEqual(followup["id"], exact["wake"]["id"])
+
+                    follower = self.fixture_send(root, follower_id, follower_name, legacy=True, named=follower_name)
+                    self.assertEqual(follower["requested_to"], follower_name)
+                    self.assertEqual((follower["wake"]["id"], follower["wake"]["state"], follower["wake"]["coalesced"]),
+                                     (followup["id"], "queueing", True))
+                    if case in ("retired name and active exact ID", "unverified registry", "queue timeout"):
+                        active = self.send(fake, "joined by an equivalent exact address", to=alternate)
+                        self.assertEqual(active["wake"]["id"], followup["id"])
+                        self.assertTrue(active["wake"]["coalesced"])
+                    self.assertEqual(self.legacy_mcp(C, "acknowledge", id=exact["id"])["receipt"], "read")
+                    if case != "active name only":
+                        retired.append({"retired": follower_name, "replacement": None})
+                    self.set_retirement_registry({} if case == "unverified registry" else retired)
+                    self.assertFalse((root / "queue-effects.jsonl").exists())
+                    release_followup.touch()
+                    self.assertEqual(lead.result(timeout=10)["wake"]["state"], "refused_retired")
+                finally:
+                    release_lead.touch()
+                    release_followup.touch()
+
+                stored = bridge.get(follower_id)
+                self.assertEqual((stored["requested_to"], stored["recipient"], stored["read_at"]), (follower_name, C, None))
+                self.assertEqual((stored["wake"]["id"], stored["wake"]["state"]), (followup["id"], state))
+                self.assertIs(stored["wake"]["detail"]["queue_attempted"], "queue" in operations)
+                self.assertIs(stored["wake"]["detail"]["link_attempted"], "open" in operations)
+                legacy = self.legacy_mcp(C, "message_status", id=follower_id)
+                self.assertEqual(legacy["wake"]["state"], "failed" if state == "skipped" else state)
+                if state == "uncertain":
+                    retry = self.fixture_send(root, follower_id, follower_name, legacy=True, named=follower_name)
+                    self.assertTrue(retry["reused_id"])
+                    self.assertEqual(retry["wake"]["state"], "uncertain")
+                    later = self.fixture_send(root, str(uuid.uuid4()), C, legacy=True)
+                    self.assertEqual((later["wake"]["id"], later["wake"]["state"]), (followup["id"], "uncertain"))
+                self.assertIn(follower_id, {row["id"] for row in self.legacy_mcp(C, "inbox", unread=True)})
+                self.assertEqual(bridge.ack(follower_id, C)["receipt"], "read")
+                self.assertEqual(fake.calls, [])
+                effects = root / "queue-effects.jsonl"
+                if operations:
+                    self.assertEqual([json.loads(line) for line in effects.read_text().splitlines()],
+                                     [[lead_id, operation] for operation in operations])
+                else:
+                    self.assertFalse(effects.exists())
+
     def test_legacy_client_can_collect_and_acknowledge_a_skipped_initial_wake(self):
         fake = Fake()
         codex_wake.turn_on(self.bridge.db, C)
@@ -2002,6 +2077,26 @@ class Concurrency(Base):
         follower = self.bridge.get(joined[0]["id"])["wake"]
         self.assertEqual((follower["id"], follower["state"]), (exact["wake"]["id"], "queued"))
         self.assertEqual(commands.calls, [self.queue_argv(), self.open_argv()])
+
+    def test_initial_exact_wake_skips_when_only_a_retired_name_remains_unread(self):
+        fake, joined = Fake(), []
+        inventory = [{"id": C, "runtime": "codex", "name_address": NAME, "surface": "shared-server"}]
+
+        def retire_during_ownership(ident):
+            joined.append(self.send(fake, "joined the initial exact wake", to=NAME))
+            self.assertTrue(joined[0]["wake"]["coalesced"])
+            self.assertEqual(joined[0]["wake"]["state"], "queueing")
+            self.assertEqual(self.bridge.ack(ident, C)["receipt"], "read")
+            self.set_retirement_registry([{"retired": NAME, "replacement": None}])
+
+        with patch.object(native, "codex_sessions", return_value=inventory):
+            exact = self.send_with_pending_initial_wake(fake, retire_during_ownership)
+        self.assertEqual(fake.calls, [])
+        self.assertEqual(exact["wake"]["state"], "initial_skipped")
+        follower = self.bridge.get(joined[0]["id"])
+        self.assertEqual(follower["wake"]["id"], exact["wake"]["id"])
+        self.assertIn("retired routes", follower["receipt"])
+        self.assertIsNone(follower["read_at"])
 
     def test_concurrent_sends_queue_one_wake_and_pending_is_not_reported_queued(self):
         release, calls, lock = threading.Event(), [], threading.Lock()
