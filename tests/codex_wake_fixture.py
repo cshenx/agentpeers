@@ -30,22 +30,9 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
     gates = gates.split(",")
     owners = 0
     run_command = subprocess.run
-<<<<<<< HEAD
     binary = root / f"{message_id}.codex" if "real-queue" in gates else Path("/fixture/codex")
-=======
     scan_ownership = wake.ownership
     listed = {}
-
-    def hold(point, release):
-        (root / f"{message_id}.{point}").touch()
-        release = root / f"{message_id}.{release}"
-        deadline = time.monotonic() + 10
-        while not release.exists():
-            if time.monotonic() >= deadline:
-                raise AssertionError(f"fixture did not release {point} gate")
-
-            time.sleep(0.005)
->>>>>>> f4c92b2 (Recheck Codex ownership after an overlapping queue)
 
     def ownership(ident):
         nonlocal owners
@@ -70,11 +57,9 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
 
     def command(argv, **kwargs):
         ident = chat.split(":", 1)[1]
-<<<<<<< HEAD
         if argv[0] == sys.executable and "preclaim" in gates:
             # Pause in the spawned child before entering the actual launcher.
             argv = [*argv[:3], __file__, "--preclaim", message_id, *argv[3:]]
-=======
         if "scan-queue" in gates:
             if argv[0] == "/usr/sbin/lsof":
                 return subprocess.CompletedProcess(argv, 1, "", "")
@@ -86,7 +71,7 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
                 if "terminal-owner" in gates:
                     listed["900000"] = ("1", "/fixture/codex", f"/fixture/codex resume {ident}")
                 if owners == 1 and "owner-snapshot" in gates:
-                    hold("owner-snapshot", "release-owner-snapshot")
+                    hold(root, message_id, "owner-snapshot", "release-owner-snapshot")
                 rows = ["1 0 /sbin/launchd", *(f"{pid} {parent} {args}" for pid, (parent, _, args) in listed.items())]
                 return subprocess.CompletedProcess(argv, 0, "\n".join(rows), "")
             if argv[:3] == ["/bin/ps", "-o", "ppid=,comm="]:
@@ -94,12 +79,12 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
                     return subprocess.CompletedProcess(argv, 1, "", "")
                 parent, executable, _ = listed[argv[-1]]
                 return subprocess.CompletedProcess(argv, 0, f"{parent} {executable}\n", "")
->>>>>>> f4c92b2 (Recheck Codex ownership after an overlapping queue)
+
         if argv[0] in (sys.executable, "/bin/ps"):
             return run_command(argv, **kwargs)
         if "real-queue" in gates and argv[0] == str(binary):
             if "prelaunch" in gates:
-                hold("prelaunch", "release-prelaunch")
+                hold(root, message_id, "prelaunch", "release-prelaunch")
             return run_command(argv, **kwargs)
         if argv[0] == "/usr/bin/open" and "opening" in gates:
             hold(root, message_id, "opening", "release-opening")
@@ -156,8 +141,6 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
                 (root / f"{message_id}.waiting").touch()
             wait_for_queue(db, ident, deadline)
 
-<<<<<<< HEAD
-=======
         if "real-queue" in gates:
             binary = root / f"{message_id}.codex"
             if outcome != "missing binary":
@@ -177,7 +160,7 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
                                   + gate + ending.get(outcome, f"printf '%s\\n' {confirmation}\n"))
                 binary.chmod(0o700)
             wake.queue_binary = lambda: str(binary)
->>>>>>> f4c92b2 (Recheck Codex ownership after an overlapping queue)
+
         wake._launch_queue = launch
         wake._wait_for_queue = wait
 
