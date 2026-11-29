@@ -290,7 +290,7 @@ class Bridge:
             if not unread:
                 chosen.update((row[0], row[1]) for row in self.db.execute(
                     select + " ORDER BY m.created DESC LIMIT 100", (key, owned)))
-            codex_wake.record_inbox_read(self.db, key)
+            codex_wake.record_inbox_read(self.db, key, chosen)
         ordered = sorted(chosen, key=lambda ident: chosen[ident], reverse=True)
         return [{"authority": AUTHORITY, **self.get(ident)} for ident in ordered]
 

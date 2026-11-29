@@ -1211,6 +1211,56 @@ mcp.serve(actor=sys.argv[2])
         self.assertNotIn("collected", sent["delivery_note"])
         self.assertEqual(fake.calls, [])
 
+    def test_handoff_collection_before_reservation_requires_exact_evidence(self):
+        from agentpeers.mcp import dispatch
+
+        former = {"id": C, "runtime": "codex", "name_address": NAME, "surface": "shared-server"}
+        replacement = {**former, "id": OTHER}
+        for reader in ("current", "0.11.4"):
+            for unique in (True, False):
+                roster = [former]
+                with self.subTest(reader=reader, unique=unique), tempfile.TemporaryDirectory() as root, \
+                     patch.dict(os.environ, {"AGENTPEERS_HOME": root}), self.legacy.Bridge() as old, \
+                     Bridge() as bridge, patch.object(self, "bridge", bridge), \
+                     patch.object(native, "codex_sessions", return_value=roster), \
+                     patch.object(self.legacy.native, "codex_sessions", return_value=roster), \
+                     patch.object(self.legacy.native, "claude_sessions", return_value=[]):
+                    codex_wake.turn_on(bridge.db, C)
+                    fake = Fake()
+                    proved = reader == "current" and unique
+
+                    def collect(_target, envelope, **kwargs):
+                        ident = envelope["id"]
+                        self.assertEqual(bridge.get(ident)["recipient"], C)
+                        roster[:] = [replacement] if unique else [former, replacement]
+                        rows = (dispatch("inbox", {"unread": True}, OTHER) if reader == "current" else
+                                old.inbox(OTHER, unread=True))
+                        self.assertEqual([row["id"] for row in rows], [ident] if unique else [])
+                        # The already-open 0.11.4 reader writes the same kind of
+                        # watermark after either lookup. Its roster is transient.
+                        self.assertEqual([row[0] for row in bridge.db.execute("SELECT chat FROM inbox_reads")],
+                                         [OTHER])
+                        self.assertEqual(bridge.db.execute("SELECT count(*) FROM wake_signals").fetchone()[0], 0)
+                        raise no_route()
+
+                    with patch.object(native, "send_codex", side_effect=collect):
+                        sent = self.send(fake, to=NAME)
+                    self.assertEqual(sent["recipient"], C)
+                    self.assertIsNone(sent["read_at"])
+                    self.assertIsNone(sent["read_by"])
+                    if proved:
+                        self.assertIsNone(sent["wake"])
+                        self.assertEqual(sent["detail"]["wake_skip_reason"],
+                                         codex_wake.INBOX_COLLECTED_BEFORE_RESERVATION)
+                        self.assertEqual(bridge.db.execute("SELECT count(*) FROM wake_signals").fetchone()[0], 0)
+                        self.assertEqual(fake.calls, [])
+                    else:
+                        self.assertNotIn("wake_skip_reason", sent["detail"])
+                        self.assertEqual(sent["wake"]["state"], "queued")
+                        self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+                    selected = bridge.db.execute("SELECT message_id FROM inbox_collections")
+                    self.assertEqual([row[0] for row in selected], [sent["id"]] if proved else [])
+
     def test_shared_wake_in_both_directions_with_queue_and_link_timeouts(self):
         old_native, old_wake = self.legacy.native, self.legacy.codex_wake
         unavailable = old_native.Unavailable("Desktop IPC connection failed", code="desktop_ipc_unsupported",
@@ -1793,6 +1843,47 @@ class Concurrency(Base):
 
         self.assert_initial_wake_stops(collect, "the recipient collected its inbox before queueing")
 
+    def test_handoff_collection_during_reservation_preserves_uncollected_exact_work(self):
+        foreign = "claude:" + OTHER.split(":", 1)[1]
+        replacement = {"id": OTHER, "runtime": "codex", "name_address": NAME, "surface": "shared-server"}
+        for exact_follower in (False, True):
+            with self.subTest(exact_follower=exact_follower), tempfile.TemporaryDirectory() as root, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": root}), Bridge() as bridge, \
+                 patch.object(self, "bridge", bridge):
+                codex_wake.turn_on(bridge.db, C)
+                fake = Fake()
+                own = self.send(fake, "replacement's exact message", to=OTHER)
+                followers = []
+
+                def collect():
+                    named = bridge.db.execute("SELECT message_id,wake_id FROM message_wakes").fetchone()
+                    if exact_follower:
+                        pinned = self.send(fake, "former holder's exact message")
+                        self.assertTrue(pinned["wake"]["coalesced"])
+                        self.assertEqual(pinned["wake"]["id"], named["wake_id"])
+                        followers.append(pinned["id"])
+                    with patch.object(native, "codex_sessions", return_value=[replacement]), Bridge() as reader:
+                        self.assertEqual(reader.inbox(foreign, unread=True), [])
+                        self.assertEqual({row["id"] for row in reader.inbox(OTHER, unread=True)},
+                                         {named["message_id"], own["id"]})
+                        if exact_follower:
+                            with self.assertRaisesRegex(ValueError, "only the addressed session"):
+                                reader.ack(followers[0], OTHER)
+                    self.assertEqual(fake.calls, [])
+
+                sent = self.send_with_pending_named_wake(fake, collect)
+                if exact_follower:
+                    self.assertEqual(sent["wake"]["state"], "queued")
+                    follower = bridge.get(followers[0])
+                    self.assertEqual(follower["wake"]["id"], sent["wake"]["id"])
+                    self.assertIsNone(follower["read_at"])
+                    self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+                else:
+                    self.assert_initial_wake_receipt(sent, codex_wake.COLLECTED)
+                    self.assertEqual(fake.calls, [])
+                selected = bridge.db.execute("SELECT message_id FROM inbox_collections")
+                self.assertEqual({row[0] for row in selected}, {sent["id"], own["id"]})
+
     def test_initial_wake_stops_after_acknowledgment(self):
         def acknowledge(message_id):
             self.assertIsNotNone(self.bridge.ack(message_id, C)["read_at"])
@@ -2197,6 +2288,27 @@ class Concurrency(Base):
 
 
 class Inbox(Base):
+    def test_selection_and_watermarks_roll_back_together(self):
+        from sqlite3 import IntegrityError
+
+        fake = Fake()
+        ids = {self.send(fake, body)["id"] for body in ("one", "two")}
+        self.bridge.db.execute("""CREATE TEMP TRIGGER reject_second_collection BEFORE INSERT ON inbox_collections
+            WHEN EXISTS (SELECT 1 FROM inbox_collections)
+            BEGIN SELECT RAISE(ABORT, 'fixture write refused'); END""")
+        with self.assertRaisesRegex(IntegrityError, "fixture write refused"):
+            self.bridge.inbox(C, unread=True)
+        with Bridge() as observer:
+            for table in ("inbox_collections", "inbox_reads", "codex_inbox_reads"):
+                self.assertEqual(observer.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+        self.bridge.db.execute("DROP TRIGGER reject_second_collection")
+        self.assertEqual({row["id"] for row in self.bridge.inbox(C, unread=True)}, ids)
+        with Bridge() as observer:
+            selected = observer.db.execute("SELECT message_id FROM inbox_collections")
+            self.assertEqual({row[0] for row in selected}, ids)
+            for table in ("inbox_reads", "codex_inbox_reads"):
+                self.assertEqual([row[0] for row in observer.db.execute(f"SELECT chat FROM {table}")], [C])
+
     def test_one_read_returns_every_unread_message_with_no_cap(self):
         with patch.object(codex_wake.subprocess, "run", side_effect=Fake()):
             for n in range(130):

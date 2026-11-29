@@ -114,6 +114,7 @@ def setup(db):
     db.execute("""CREATE TABLE IF NOT EXISTS wake_held (message_id TEXT PRIMARY KEY)""")
     db.execute("""CREATE TABLE IF NOT EXISTS inbox_reads (chat TEXT PRIMARY KEY, read_at REAL NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS codex_inbox_reads (chat TEXT PRIMARY KEY, read_at REAL NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS inbox_collections (message_id TEXT PRIMARY KEY) WITHOUT ROWID""")
     db.execute("""CREATE TABLE IF NOT EXISTS wake_joins (message_id TEXT PRIMARY KEY, joined_at REAL NOT NULL)""")
     # Earlier 0.11.5 builds used a state that 0.11.4 senders cannot coalesce.
     if db.execute("SELECT 1 FROM wake_signals WHERE state='link_uncertain' LIMIT 1").fetchone():
@@ -219,7 +220,7 @@ def annotate(sessions):
     return sessions
 
 
-def record_inbox_read(db, chat):
+def record_inbox_read(db, chat, message_ids):
     """Record collection in the same write transaction as the inbox selection."""
     now = time.time()
     # Keep the legacy watermark for old senders. They also write it, so even a
@@ -229,6 +230,7 @@ def record_inbox_read(db, chat):
     if chat.startswith("codex:"):
         db.execute("INSERT INTO codex_inbox_reads VALUES (?,?) ON CONFLICT(chat) DO UPDATE SET read_at=excluded.read_at",
                    (chat, now))
+    db.executemany("INSERT OR IGNORE INTO inbox_collections VALUES (?)", ((ident,) for ident in message_ids))
 
 
 def wake_outcome(state, detail):
@@ -249,9 +251,11 @@ def wake_outcome(state, detail):
     return state
 
 
-# A legacy read covers the literal mailbox spelling. A follower can join
-# after a partial read even if it reserved its message ID before the read.
-UNCOLLECTED = ("m.read_at IS NULL AND (r.read_at IS NULL OR "
+# A legacy watermark covers the literal mailbox spelling. Only a recorded
+# selection proves that a read by another mailbox collected the message.
+# A follower can join after a partial read even if it reserved its ID before the read.
+INBOX_SELECTED = "EXISTS (SELECT 1 FROM inbox_collections i WHERE i.message_id=m.id)"
+UNCOLLECTED = ("m.read_at IS NULL AND NOT " + INBOX_SELECTED + " AND (r.read_at IS NULL OR "
                "r.read_at < max(s.created,m.created,coalesce(j.joined_at,s.created)))")
 EXACT_ROUTE = "codex_session_key(m.recipient)=? AND codex_session_key(mr.requested_to)=?"
 
@@ -639,11 +643,11 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
             "SELECT m.read_at, m.detail FROM messages m "
             "LEFT JOIN inbox_reads r ON r.chat=m.recipient "
             "LEFT JOIN codex_inbox_reads c ON c.chat=? WHERE m.id=? "
-            "AND (m.read_at IS NOT NULL OR r.read_at>=? OR c.read_at>=?)",
+            "AND (m.read_at IS NOT NULL OR r.read_at>=? OR c.read_at>=? OR " + INBOX_SELECTED + ")",
             (chat, message_id, assigned_at, assigned_at)).fetchone()
         if already_seen:
-            # Acknowledgment alone also suppresses wake. The inbox watermark
-            # proves collection of this message while it is still unacknowledged.
+            # Acknowledgment also suppresses wake. An unacknowledged match
+            # here has inbox collection evidence.
             if already_seen["read_at"] is None:
                 # Keep the reason with the message since no wake was reserved.
                 detail = json.loads(already_seen["detail"] or "{}")
