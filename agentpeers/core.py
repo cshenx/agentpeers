@@ -202,7 +202,8 @@ class Bridge:
             result["destination_note"] = "At the failed attempt: " + explanation + (" The recipient has since read the saved mailbox message." if result["read_at"] else
                 " " + local_save_note if unverified_save else
                 " The message is saved for the recipient to collect from its mailbox; a wake signal asks the chat "
-                "to collect it, which is not delivery." if result["recipient"] and wake and wake["state"] == "queued" else
+                "to collect it, which is not delivery."
+                if result["recipient"] and wake and wake["state"] in ("queued", "link_uncertain") else
                 " The message is saved for the recipient to collect from its mailbox; "
                 "it will not automatically arrive when the chat is reopened." if result["recipient"] else
                 " No recipient mailbox assigned; nothing was saved for delivery.")

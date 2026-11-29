@@ -44,9 +44,10 @@ def no_route():
 class Fake:
     """Stands in for subprocess.run: records argv, answers codex queue and open, refuses anything else."""
 
-    def __init__(self, queue=0, opened=0, queue_out=None, queue_error=None):
+    def __init__(self, queue=0, opened=0, queue_out=None, queue_error=None, open_error=None):
         self.calls, self.queue, self.opened, self.queue_error = [], queue, opened, queue_error
         self.queue_out = ("Queued message " + QUEUE_ID + " for thread " + IDENT + ".\n") if queue_out is None else queue_out
+        self.open_error = open_error
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
@@ -55,6 +56,8 @@ class Fake:
                 raise self.queue_error
             return subprocess.CompletedProcess(argv, self.queue, self.queue_out if self.queue == 0 else "", "")
         if argv[0] == "/usr/bin/open":
+            if self.open_error:
+                raise self.open_error
             return subprocess.CompletedProcess(argv, self.opened, b"", b"")
         raise AssertionError("unexpected command " + repr(argv))
 
@@ -535,6 +538,57 @@ class WakeOnSend(Base):
                     self.assertNotIn("check its inbox", updated["wake"]["note"])
                     self.assertEqual(fake.calls, calls)
 
+    def test_link_timeout_updates_pending_receipts_and_coalesces_later_sends(self):
+        fake = Fake(open_error=subprocess.TimeoutExpired(self.open_argv(), 10))
+        pending = []
+
+        def run(argv, **kwargs):
+            if argv == self.open_argv():
+                with Bridge() as bridge:
+                    pending.append(bridge.send(A, C, "joins pending link", "test only", expects="ack"))
+            return fake(argv, **kwargs)
+
+        first = self.send(run, "first")
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["wake"]["state"], "queueing")
+        self.assertTrue(pending[0]["wake"]["coalesced"])
+        self.assertEqual(pending[0]["receipt"], "saved unread; wake not yet confirmed")
+        self.assertIn("The earlier wake outcome is still pending.", pending[0]["wake"]["note"])
+
+        later = self.send(fake, "joins timed-out link")
+        updated = self.bridge.get(pending[0]["id"])
+        wake_id = first["wake"]["id"]
+        receipt = "saved unread; wake queued, app link outcome uncertain after timeout, not retried"
+        for message in (first, updated, later):
+            wake = message["wake"]
+            self.assertEqual((wake["id"], wake["state"]), (wake_id, "link_uncertain"))
+            self.assertEqual(wake["detail"]["queued_message"], QUEUE_ID)
+            self.assertTrue(wake["detail"]["link_attempted"])
+            self.assertIn("timed out", wake["detail"]["reason"])
+            self.assertEqual(message["receipt"], receipt)
+            self.assertIn("app link outcome uncertain after timeout", message["delivery_note"])
+            self.assertIn("a wake signal asks the chat", message["destination_note"])
+            self.assertIsNone(message["read_at"])
+        for message in (updated, later):
+            self.assertTrue(message["wake"]["coalesced"])
+            note = message["wake"]["note"]
+            self.assertIn("The signal was queued. The app link request timed out and its outcome is unknown.", note)
+            self.assertIn("AgentPeers will never retry it automatically.", note)
+            self.assertNotIn("The app link was never attempted.", note)
+        self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+
+        expires = first["wake"]["queued_at"] + codex_wake.COALESCE_SECONDS
+        with patch.object(codex_wake.time, "time", return_value=expires + 1):
+            reused = self.send(fake, "first", ident=first["id"])
+            self.assertTrue(reused["reused_id"])
+            self.assertEqual(reused["wake"]["id"], wake_id)
+            self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+            fresh = Fake()
+            new = self.send(fresh, "new wake after expiry")
+        self.assertNotEqual(new["wake"]["id"], wake_id)
+        self.assertFalse(new["wake"]["coalesced"])
+        self.assertEqual(fresh.calls, [self.queue_argv(), self.open_argv()])
+
     def test_missing_cli_and_failed_link_are_recorded(self):
         message = self.send(Fake(queue_error=FileNotFoundError("codex")))
         self.assertEqual(message["wake"]["state"], "failed")
@@ -543,6 +597,9 @@ class WakeOnSend(Base):
         self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
         self.assertEqual(message["wake"]["state"], "link_failed")
         self.assertIn("app link failed", message["receipt"])
+        following = self.send(fake, "follows failed app link")
+        self.assertNotEqual(following["wake"]["id"], message["wake"]["id"])
+        self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()] * 2)
 
     def test_other_systems_never_run_anything(self):
         fake = Fake()

@@ -47,7 +47,7 @@ DISCLOSURE = ("Wake is off unless turned on for a chat. When it is on for a Code
 # Later messages can share a wake while the chat has yet to check its inbox.
 # Past this age a lost wake no longer blocks a new one.
 COALESCE_SECONDS = 3600
-OUTSTANDING = ("queueing", "queued", "uncertain")
+OUTSTANDING = ("queueing", "queued", "uncertain", "link_uncertain")
 QUEUED = re.compile(r"Queued message ([0-9a-fA-F-]{36})")
 # ps flattens argv. Match complete UUIDs even next to quotes, option separators,
 # or the colon of a URN, while excluding fragments of longer identifiers.
@@ -55,6 +55,7 @@ COMMAND_UUID = re.compile(r"(?<!\w)(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12
                           re.IGNORECASE)
 RECEIPTS = {"queueing": "saved unread; wake not yet confirmed", "queued": "saved unread; wake queued",
             "uncertain": "saved unread; wake uncertain, not retried",
+            "link_uncertain": "saved unread; wake queued, app link outcome uncertain after timeout, not retried",
             "link_failed": "saved unread; wake queued but the app link failed, not retried",
             "failed": "saved unread; wake failed, not retried",
             "refused_owner": "saved unread; not woken: a separate process owns this chat",
@@ -66,6 +67,7 @@ COALESCED_NOTES = {
     "queued": "The signal was queued and the app link was requested. The signal asks the chat to check its inbox.",
     "uncertain": "The earlier wake outcome is uncertain.",
     "failed": "The earlier wake failed.",
+    "link_uncertain": "The signal was queued. The app link request timed out and its outcome is unknown.",
     "link_failed": "The signal was queued. The app link request failed.",
 }
 
@@ -410,6 +412,9 @@ def run_wake(chat, *, requested_to, root):
                                 capture_output=True, timeout=10)
         if opened.returncode:
             return "link_failed", {**detail, "reason": "open exited " + str(opened.returncode)}
+    except subprocess.TimeoutExpired as exc:
+        # The app may have received the link before open timed out.
+        return "link_uncertain", {**detail, "reason": "app link outcome unknown: " + str(exc)}
     except (OSError, subprocess.SubprocessError) as exc:
         return "link_failed", {**detail, "reason": "could not open the wake link: " + str(exc)}
     return "queued", detail
@@ -466,7 +471,7 @@ def receipt(db, message_id, read_at):
                 note.append(COALESCED_NOTES[state])
             if detail.get("link_attempted") is False:
                 note.append("The app link was never attempted.")
-            if state in ("uncertain", "failed", "link_failed"):
+            if state in ("uncertain", "failed", "link_uncertain", "link_failed"):
                 note.append("AgentPeers will never retry it automatically.")
         wake["note"] = " ".join(note)
     wake["proof"] = "A queued wake is not delivery or a read. The receiving chat marks the peer message read by acknowledging or replying."
