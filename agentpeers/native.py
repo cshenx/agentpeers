@@ -76,32 +76,34 @@ def claude_sessions():
             pid = data["pid"]
             if type(pid) is not int or pid < 2 or path.stem != str(pid):
                 continue
+            sock = owned_path(data["messagingSocketPath"], stat.S_ISSOCK)
             try:
                 os.kill(pid, 0)
             except PermissionError as exc:
                 raise Unavailable("cannot verify Claude processes from this sandbox; use host access") from exc
             # A stale registry entry must not address a recycled PID.
-            if data.get("procStart"):
+            recorded = data.get("procStart")
+            if not isinstance(recorded, str) or not recorded.strip():
+                raise Unavailable("Claude's messaging registration lacks a process start time; discovery is incomplete")
+            try:
+                start = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)],
+                                       capture_output=True, text=True, timeout=3,
+                                       env={**os.environ, "TZ": "UTC", "LC_ALL": "C"})
+            except subprocess.TimeoutExpired as exc:
+                raise Unavailable("Claude process identity check timed out; discovery is incomplete") from exc
+            if start.returncode != 0:
                 try:
-                    start = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
-                                           capture_output=True, text=True, timeout=3,
-                                           env={**os.environ, "TZ": "UTC", "LC_ALL": "C"})
-                except subprocess.TimeoutExpired as exc:
-                    raise Unavailable("Claude process identity check timed out; discovery is incomplete") from exc
-                if start.returncode != 0:
-                    try:
-                        os.kill(pid, 0)
-                    except ProcessLookupError:
-                        continue
-                    raise Unavailable("cannot verify Claude process start time; use host access")
-                try:
-                    actual = datetime.strptime(" ".join(start.stdout.split()), "%a %b %d %H:%M:%S %Y")
-                    recorded = datetime.strptime(" ".join(data["procStart"].split()), "%a %b %d %H:%M:%S %Y")
-                except ValueError as exc:
-                    raise Unavailable("Claude process identity format is unsupported; no message submitted") from exc
-                if actual != recorded:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
                     continue
-            sock = owned_path(data["messagingSocketPath"], stat.S_ISSOCK)
+                raise Unavailable("cannot verify Claude process start time; use host access")
+            try:
+                actual = datetime.strptime(" ".join(start.stdout.split()), "%a %b %d %H:%M:%S %Y")
+                recorded = datetime.strptime(" ".join(recorded.split()), "%a %b %d %H:%M:%S %Y")
+            except ValueError as exc:
+                raise Unavailable("Claude process identity format is unsupported; no message submitted") from exc
+            if actual != recorded:
+                continue
             found.append({"id": "claude:" + data["sessionId"], "runtime": "claude",
                           "name": data.get("name") or str(pid), "name_address": data.get("name"), "cwd": data.get("cwd"),
                           "status": data.get("status", "unknown"), "pid": pid,

@@ -460,7 +460,7 @@ def rollout(ident):
     return found[0]
 
 
-def is_sender_process(pid, ancestry, processes):
+def is_sender_process(pid, ancestry, processes, claude_pid):
     parent, command = processes[pid]
     if pid not in ancestry and (parent not in ancestry or command != processes[parent][1]):
         return False
@@ -471,27 +471,33 @@ def is_sender_process(pid, ancestry, processes):
         # A shell can fork a subshell that inherits its command, alongside the sender.
         # For that case, verify the wrapper's parent link and the shared executable too.
         return pid in ancestry or process(parent) == (processes[parent][0], info[1])
-    if pid not in ancestry or Path(info[1]).name != "claude":
-        return False
-    # On macOS ps can report the launcher's argv[0] as comm. Require the
-    # native session registration as well as the process name and ancestry.
+    # On macOS comm can reflect argv[0], so the name alone proves nothing.
+    return pid == claude_pid and Path(info[1]).name == "claude"
+
+
+def claude_sender_pid(sender, ancestors):
+    """Match the nearest registered Claude ancestor to the sender of this wake."""
     try:
-        return any(session["pid"] == pid for session in native.claude_sessions())
+        sessions = {row["pid"]: row["id"] for row in native.claude_sessions()}
     except native.Unavailable:
-        return False
+        return None
+    for pid in ancestors:
+        if pid in sessions:
+            return pid if sessions[pid] == sender else None
+    return None
 
 
-def ownership(ident):
+def ownership(ident, *, sender):
     """Refuse unless only the desktop app (or nothing) holds the chat. Fails safe on any doubt.
 
     Two independent views: processes holding the chat's rollout file (lsof),
     and processes naming the chat on their command line (a terminal resume).
-    The sender, verified ancestor shells and their verified forked copies, and
-    registered Claude ancestors can name the chat without claiming it. Every file
-    holder and other naming process must belong to the desktop app. Once a signal
-    is queued, any process that has the chat loaded may run it. Codex offers no
-    lock an outside tool can hold, so a process can load the chat between this
-    check and the queue call. The receipt records both times.
+    The sender, its verified ancestor shells and their verified forked copies,
+    and its identified Claude process can name the chat without claiming it.
+    Every file holder and other naming process must belong to the desktop app.
+    Once a signal is queued, any process that has the chat loaded may run it.
+    Codex offers no lock an outside tool can hold, so a process can load the chat
+    between this check and the queue call. The receipt records both times.
     """
     app = native.codex_desktop_app()
     if not app:
@@ -528,20 +534,24 @@ def ownership(ident):
             naming.append(pid)
 
     # Trace the sender using the same listing that supplied the command lines.
-    sender = os.getpid()
-    ancestry, pid = set(), sender
+    wake_pid = os.getpid()
+    ancestry, pid = [], wake_pid
     while pid > 1 and pid in processes and len(ancestry) < 30:
         if pid in ancestry:
             raise NotWoken("refused_uncertain", "the sender's process ancestry contains a cycle")
-        ancestry.add(pid)
+        ancestry.append(pid)
         pid = processes[pid][0]
+    ancestors = ancestry[1:]
+    claude_pid = None
+    if sender.startswith("claude:") and any(int(pid) in ancestors for pid in naming if pid not in holders):
+        claude_pid = claude_sender_pid(sender, ancestors)
     owners = []
     queue_args = f" queue --thread {ident} --message {WAKE_TEXT}"
     for pid in dict.fromkeys(holders + naming):
         if not pid.isdigit():
             raise NotWoken("refused_uncertain", "unreadable process id " + repr(pid))
         candidate = int(pid)
-        if pid not in holders and (candidate == sender or is_sender_process(candidate, ancestry, processes)):
+        if pid not in holders and (candidate == wake_pid or is_sender_process(candidate, ancestry, processes, claude_pid)):
             continue
         # The argv identifies a possible AgentPeers queue, not its reservation.
         # Use it only to decide whether to wait and run a fresh ownership scan.
@@ -804,7 +814,7 @@ def _launch_queue(db, root, wake, command, env):
     return result
 
 
-def run_wake(chat, *, requested_to, root, queue, check_eligibility):
+def run_wake(chat, *, sender, requested_to, root, queue, check_eligibility):
     """Check the route and wake eligibility before queueing. Never retry a queue attempt.
 
     Every refusal happens before the queue. Nothing runs between the queue and
@@ -817,7 +827,7 @@ def run_wake(chat, *, requested_to, root, queue, check_eligibility):
         return "failed", {**detail, "reason": "wake requires macOS"}
     binary = queue_binary()
     try:
-        detail["owner"] = ownership(ident)
+        detail["owner"] = ownership(ident, sender=sender)
     except NotWoken as exc:
         if exc.queue_process_seen:
             detail["queue_process_seen"] = True
@@ -934,7 +944,7 @@ def resolve_exact_followers(db, chat, refused_wake, refusal, now, *, root, can_w
     return followup
 
 
-def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
+def complete_wake(db, wake, chat, *, sender, requested_to, root, is_followup=False):
     collected = []
     skipped = None
     deadline = None
@@ -994,7 +1004,7 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
     while True:
         checking_since = time.time()
         try:
-            state, detail = run_wake(chat, requested_to=requested_to, root=root,
+            state, detail = run_wake(chat, sender=sender, requested_to=requested_to, root=root,
                                      queue=lambda argv, env: _launch_queue(db, root, wake, argv, env),
                                      check_eligibility=check_eligibility)
         except _QueueEligibilityChanged:
@@ -1045,7 +1055,7 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
             await_competitor(other.wake, other.untracked)
 
 
-def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, root, visibility):
+def after_unavailable(db, message_id, chat, expects, reply_to, *, sender, requested_to, root, visibility):
     """Called after a send to a codex: chat stored the message with no live route."""
     if not enabled(db, chat):
         return None
@@ -1090,11 +1100,11 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
             return current["id"]
         wake = _reserve_wake(db, chat, now, root)
         db.execute("INSERT INTO message_wakes VALUES (?,?,0)", (message_id, wake))
-    followup = complete_wake(db, wake, chat, requested_to=requested_to, root=root)
+    followup = complete_wake(db, wake, chat, sender=sender, requested_to=requested_to, root=root)
     if followup is not None:
         # Only the owner of the refused wake can reserve this attempt. It uses
         # the exact chat ID and checks current eligibility after ownership and retirement.
-        complete_wake(db, followup, chat, requested_to=chat, root=root, is_followup=True)
+        complete_wake(db, followup, chat, sender=sender, requested_to=chat, root=root, is_followup=True)
     return wake
 
 

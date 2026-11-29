@@ -55,7 +55,7 @@ def main(source, package, actor, message_id, named, outcome, gates):
 
         mcp.Bridge.__init__ = init_with_assignment_gate
 
-    def ownership(ident):
+    def ownership(ident, **kwargs):
         nonlocal owners
         assert ident == chat.split(":", 1)[1], ident
         owners += 1
@@ -67,7 +67,7 @@ def main(source, package, actor, message_id, named, outcome, gates):
         if outcome == "refusal":
             raise wake.NotWoken("refused_uncertain", "fixture could not verify ownership")
         if "scan-queue" in gates or "scan-host" in gates:
-            return scan_ownership(ident)
+            return scan_ownership(ident, **kwargs)
         return {"app": "/Fixture/ChatGPT.app"}
 
     def no_route(*args, **kwargs):

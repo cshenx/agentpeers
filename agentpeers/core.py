@@ -523,7 +523,7 @@ class Bridge:
                 self.db.execute("UPDATE message_routes SET sender_name=? WHERE message_id=?", (sender_name, ident))
             visibility = codex_wake.mailbox_visibility(self.db, recipient, expects, reply_to, self.root)
             codex_wake.after_unavailable(self.db, ident, recipient, expects, reply_to,
-                                         requested_to=requested_to, root=self.root, visibility=visibility)
+                                         sender=sender, requested_to=requested_to, root=self.root, visibility=visibility)
             return self.get(ident)
         if by_name:
             self.remember(r for r in rows if r["id"] in (sender, recipient))
@@ -618,7 +618,7 @@ class Bridge:
         if status == "unavailable" and recipient.startswith("codex:") and not detail.get("retirement_refused"):
             # Stored first, as without wake. Then at most one wake signal, never retried.
             codex_wake.after_unavailable(self.db, ident, recipient, expects, reply_to,
-                                         requested_to=requested_to, root=self.root, visibility=visibility)
+                                         sender=sender, requested_to=requested_to, root=self.root, visibility=visibility)
         return self.get(ident)
 
     def ask_dispatcher(self, assignment_id, actor, question):
