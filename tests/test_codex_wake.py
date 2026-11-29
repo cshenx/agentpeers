@@ -514,7 +514,7 @@ class WakeOnSend(Base):
         self.assertEqual(second["receipt"], "saved unread; wake queued")
         self.assertIn("The signal was queued and the app link was requested.", second["wake"]["note"])
         self.assertIn("asks the chat to check its inbox", second["wake"]["note"])
-        self.assertIn("shares an earlier wake", second["delivery_note"])
+        self.assertIn("shares a wake", second["delivery_note"])
         # The woken chat reads its inbox: later messages may arrive after that read, so they get a new wake.
         self.assertEqual([m["body"] for m in self.bridge.inbox(C, unread=True)], ["three", "two", "one"])
         self.assertEqual(self.bridge.get(second["id"])["receipt"], "saved unread; wake queued")
@@ -591,7 +591,7 @@ class WakeOnSend(Base):
                 self.assertEqual(wake["state"], "uncertain")
                 self.assertFalse(wake["detail"]["link_attempted"])
                 self.assertEqual(following["receipt"], "saved unread; wake uncertain, not retried")
-                self.assertIn("The earlier wake outcome is uncertain.", wake["note"])
+                self.assertIn("The shared wake outcome is uncertain.", wake["note"])
                 self.assertIn("The app link was never attempted.", wake["note"])
                 self.assertIn("AgentPeers will never retry it automatically.", wake["note"])
                 self.assertNotIn("check its inbox", wake["note"])
@@ -601,7 +601,7 @@ class WakeOnSend(Base):
 
     def test_coalesced_pending_receipt_reflects_later_queue_or_link_failure(self):
         for fake, state, receipt, note, calls in (
-            (Fake(queue=1), "failed", "wake failed, not retried", "The earlier wake failed.", [self.queue_argv()]),
+            (Fake(queue=1), "failed", "wake failed, not retried", "The shared wake failed.", [self.queue_argv()]),
             (Fake(opened=1), "link_failed", "wake queued but the app link failed, not retried",
              "The app link request failed.", [self.queue_argv(), self.open_argv()]),
         ):
@@ -644,7 +644,7 @@ class WakeOnSend(Base):
         self.assertEqual(pending[0]["wake"]["state"], "queueing")
         self.assertTrue(pending[0]["wake"]["coalesced"])
         self.assertEqual(pending[0]["receipt"], "saved unread; wake not yet confirmed")
-        self.assertIn("The earlier wake outcome is still pending.", pending[0]["wake"]["note"])
+        self.assertIn("The shared wake outcome is still pending.", pending[0]["wake"]["note"])
 
         later = self.send(fake, "joins timed-out link")
         updated = self.bridge.get(pending[0]["id"])
@@ -819,7 +819,10 @@ mcp.serve(actor=sys.argv[2])
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
         cases = (("refusal", "refused_uncertain", []), ("pending", "queued", ["queue", "open"]),
                  ("queued", "queued", ["queue", "open"]), ("queue timeout", "uncertain", ["queue"]),
+                 ("link timeout", "link_failed", ["queue", "open"]),
                  ("link failure", "link_failed", ["queue", "open"]),
+                 ("queued then read", "queued", ["queue", "open"]),
+                 ("named queued", "queued", ["queue", "open"]),
                  ("queued then refusal", "queued", ["queue", "open"]))
         for phase in ("initial", "before follow-up reservation", "follow-up"):
             for outcome, newer_state, operations in cases:
@@ -858,10 +861,15 @@ mcp.serve(actor=sys.argv[2])
                             newer = bridge.get(newer_id)
                             self.assertEqual(newer["wake"]["state"], "queueing")
                         else:
-                            newer = self.fixture_send(root, newer_id, C, legacy=True,
-                                                      outcome="queued" if outcome == "queued then refusal" else outcome)
+                            newer_name = "other-fixture-name" if outcome == "named queued" else ""
+                            newer = self.fixture_send(root, newer_id, newer_name or C, legacy=True, named=newer_name,
+                                                      outcome="queued" if newer_state == "queued" else outcome)
                             self.assertEqual(newer["wake"]["state"], newer_state)
                         self.assertNotEqual(newer["wake"]["id"], older["id"])
+                        if outcome == "queued then read":
+                            read = self.legacy_mcp(C, "inbox", unread=True)
+                            self.assertIn(newer_id, {row["id"] for row in read})
+                            self.assertNotIn(missed["id"], {row["id"] for row in read})
                         if outcome in ("refusal", "queued then refusal"):
                             refused = newer
                             if outcome == "queued then refusal":
@@ -884,6 +892,8 @@ mcp.serve(actor=sys.argv[2])
                             release.touch()
 
                     receipt = bridge.get(missed["id"])
+                    self.assertEqual((receipt["recipient"], receipt["requested_to"], receipt["recipient_name"]),
+                                     (alternate, alternate, None))
                     self.assertIsNone(receipt["read_at"])
                     if outcome == "refusal":
                         self.assertEqual(receipt["wake"]["state"], "queued")
@@ -891,10 +901,55 @@ mcp.serve(actor=sys.argv[2])
                             self.assertNotEqual(receipt["wake"]["id"], lead_receipt["wake"]["id"])
                         expected = [[lead_id, "queue"], [lead_id, "open"]]
                     else:
-                        states = {"initial": "initial_skipped", "before follow-up reservation": "refused_retired",
-                                  "follow-up": "skipped"}
-                        self.assertEqual(receipt["wake"]["state"], states[phase])
+                        if phase == "before follow-up reservation" and outcome in ("queued", "queue timeout",
+                                                                                 "link timeout"):
+                            wake = receipt["wake"]
+                            updated = bridge.get(newer_id)["wake"]
+                            self.assertEqual((wake["id"], wake["chat"], wake["state"], wake["detail"]),
+                                             (newer["wake"]["id"], C, updated["state"], newer["wake"]["detail"]))
+                            self.assertTrue(wake["coalesced"])
+                            self.assertEqual(wake["state"], "link_uncertain" if outcome == "link timeout" else newer_state)
+                            self.assertEqual(receipt["receipt"], updated["receipt"])
+                            self.assertIn("shared wake", wake["note"])
+                        else:
+                            self.assertEqual(receipt["wake"]["state"], "initial_skipped" if not named else "skipped")
+                            self.assertEqual(receipt["wake"]["detail"]["reason"],
+                                             "a newer wake reservation superseded it" if phase != "follow-up" else
+                                             "The follow-up is no longer eligible.")
+                            self.assertIs(receipt["wake"]["detail"]["queue_attempted"], False)
+                            if phase == "before follow-up reservation":
+                                self.assertEqual(receipt["receipt"],
+                                                 "saved unread; not woken: a newer wake reservation superseded it")
                         expected = [[newer_id, operation] for operation in operations]
+                    if phase == "before follow-up reservation":
+                        self.assertNotEqual(receipt["wake"]["id"], lead_receipt["wake"]["id"])
+                        self.assertNotIn("retired", receipt["receipt"])
+                        self.assertNotIn("retired_name_only", receipt["wake"]["detail"])
+                        self.assertEqual(bridge.get(lead_id)["wake"], lead_receipt["wake"])
+                        legacy = self.legacy_mcp(alternate, "message_status", id=missed["id"])
+                        self.assertEqual(legacy["wake"]["id"], receipt["wake"]["id"])
+                        legacy_states = {"skipped": "failed", "link_uncertain": "uncertain"}
+                        self.assertEqual(legacy["wake"]["state"], legacy_states.get(receipt["wake"]["state"],
+                                                                                   receipt["wake"]["state"]))
+                        self.assertIsNone(legacy["read_at"])
+                        fake = Fake()
+                        reused = self.send(fake, to=alternate, ident=missed["id"])
+                        self.assertTrue(reused["reused_id"])
+                        self.assertEqual(reused["wake"], receipt["wake"])
+                        if outcome in ("pending", "queued", "queue timeout", "link timeout", "named queued"):
+                            # A skipped receipt for the collected canonical follower must not eclipse the live wake.
+                            self.assertEqual(bridge.get(canonical)["wake"]["state"], "skipped")
+                            follower = self.send(fake, "new current send after the name refusal")
+                            legacy_follower = self.fixture_send(root, str(uuid.uuid4()), C, legacy=True)
+                            for shared in (follower, legacy_follower):
+                                self.assertEqual(shared["wake"]["id"], newer["wake"]["id"])
+                                self.assertTrue(shared["wake"]["coalesced"])
+                        self.assertEqual(fake.calls, [])
+                        ack = self.legacy_mcp(alternate, "acknowledge", id=missed["id"])
+                        acknowledged = bridge.get(missed["id"])
+                        self.assertEqual(acknowledged["receipt"], "read")
+                        self.assertEqual((acknowledged["read_at"], acknowledged["read_by"]), (ack["read_at"], alternate))
+                        self.assertEqual(acknowledged["wake"]["id"], receipt["wake"]["id"])
                     effects = [json.loads(line) for line in (root / "queue-effects.jsonl").read_text().splitlines()]
                     self.assertEqual(effects, expected)
 
@@ -947,7 +1002,7 @@ mcp.serve(actor=sys.argv[2])
 
                     if scope == "current":
                         self.assertEqual(fake.calls, [])
-                        if phase == "follow-up":
+                        if phase != "initial":
                             exact = bridge.get(messages[C])["wake"]
                             self.assertEqual(exact["state"], "skipped", exact["detail"])
                             self.assertNotEqual(exact["id"], sent["wake"]["id"])
@@ -960,7 +1015,9 @@ mcp.serve(actor=sys.argv[2])
                             self.assertNotEqual(queued["id"], sent["wake"]["id"])
                         if phase == "before follow-up reservation":
                             seen = C if unseen == alternate else alternate
-                            self.assertEqual(bridge.get(messages[seen])["wake"]["id"], sent["wake"]["id"])
+                            collected = bridge.get(messages[seen])
+                            self.assertEqual(collected["wake"]["state"], "skipped")
+                            self.assertIsNone(collected["read_at"])
 
     def test_newer_refusal_before_queue_preserves_pending_uncollected_work(self):
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
@@ -1680,7 +1737,7 @@ class Concurrency(Base):
         self.assertEqual(follower["wake"]["id"], first["wake"]["id"])
         self.assertTrue(follower["wake"]["coalesced"])
         self.assert_initial_wake_receipt(follower, reason)
-        self.assertIn("The earlier wake was skipped because " + reason, follower["wake"]["note"])
+        self.assertIn("The shared wake was skipped because " + reason, follower["wake"]["note"])
         self.assertEqual(fake.calls, [])
 
     def test_initial_wake_stops_after_global_opt_out(self):
@@ -1801,8 +1858,31 @@ class Concurrency(Base):
                 named = self.send_with_pending_named_wake(fake, during_ownership)["wake"]
                 exact = self.bridge.get(pending[0]["id"])["wake"]
                 self.assertEqual(named["state"], "refused_retired")
-                self.assertEqual((exact["id"], exact["state"]), (named["id"], "refused_retired"))
+                self.assertNotEqual(exact["id"], named["id"])
+                self.assertEqual(exact["state"], "skipped")
+                self.assertEqual(exact["detail"]["reason"], "the recipient collected its inbox before queueing"
+                                 if action == "inbox read" else "wake was turned off before queueing")
                 self.assertEqual(fake.calls, [])
+
+    def test_exact_receipt_for_a_stored_name_only_refusal(self):
+        fake, pending = Fake(), []
+
+        def during_ownership():
+            pending.append(self.send(fake))
+            self.set_retirement_registry([{"retired": NAME, "replacement": None}])
+            codex_wake.turn_off(self.bridge.db, C)
+
+        named = self.send_with_pending_named_wake(fake, during_ownership)
+        # Re-create the association saved by earlier builds when the follow-up was skipped.
+        with self.bridge.db:
+            self.bridge.db.execute("UPDATE message_wakes SET wake_id=?,coalesced=1 WHERE message_id=?",
+                                   (named["wake"]["id"], pending[0]["id"]))
+        exact = self.bridge.get(pending[0]["id"])
+        self.assertEqual(exact["wake"]["state"], "skipped")
+        self.assertIn("no exact-ID wake was associated", exact["receipt"])
+        self.assertIsNone(exact["read_at"])
+        self.assertEqual(self.bridge.get(named["id"])["wake"], named["wake"])
+        self.assertEqual(fake.calls, [])
 
     def test_reserved_exact_followup_checks_retirement_again(self):
         fake, pending = Fake(), []
@@ -1958,7 +2038,7 @@ class Concurrency(Base):
                     wake = results[n]["wake"]
                     self.assertTrue(wake["coalesced"])
                     self.assertEqual(wake["state"], "queueing")
-                    self.assertIn("The earlier wake outcome is still pending.", wake["note"])
+                    self.assertIn("The shared wake outcome is still pending.", wake["note"])
                     self.assertNotIn("collects every unread message", wake["note"])
                 self.assertEqual(calls, [self.queue_argv()])
             finally:

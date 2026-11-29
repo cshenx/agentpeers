@@ -47,6 +47,8 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
                 return subprocess.CompletedProcess(argv, 0, f"Queued message {message_id} for thread {ident}.\n", "")
             assert argv == ["/usr/bin/open", "-g", "codex://threads/wake/" + ident], argv
             effects.write(json.dumps([message_id, "open"]) + "\n")
+            if outcome == "link timeout":
+                raise subprocess.TimeoutExpired(argv, 10)
             return subprocess.CompletedProcess(argv, int(outcome == "link failure"), b"", b"")
 
     native.claude_sessions = lambda: []

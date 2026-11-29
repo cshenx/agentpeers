@@ -143,7 +143,8 @@ class Bridge:
         result["delivery"] = "read" if result["read_at"] else result["status"]
         result["transport_status"] = result["status"]
         result["mailbox_available"] = bool(result["recipient"])
-        wake = codex_wake.receipt(self.db, ident, result["read_at"])
+        wake = codex_wake.receipt(self.db, ident, result["read_at"],
+                                  requested_to=result["requested_to"], recipient=result["recipient"])
         result["wake"] = wake
         detail = result["detail"] or {}
         failure = detail.get("route_failure", {})
@@ -181,7 +182,7 @@ class Bridge:
         elif result["status"] == "unavailable" and result["recipient"]:
             result["delivery_note"] = ("Read from the mailbox; automatic delivery was unavailable." if result["read_at"] else
                 "Saved unread; wake queued. Not delivered. The peer message is in the recipient's AgentPeers mailbox. "
-                + ("This message shares an earlier wake. " if wake["coalesced"] else "")
+                + ("This message shares a wake. " if wake["coalesced"] else "")
                 + "The wake route uses codex queue for a fixed signal and requests the ChatGPT app's wake link. "
                 "The signal asks the chat to collect its inbox. The chat marks the message read by "
                 "acknowledging or replying. Do not resend."

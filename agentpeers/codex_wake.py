@@ -12,6 +12,7 @@ read only as inbox tool output. A wake is never delivery or a read receipt,
 and a failed or uncertain wake is recorded and never retried.
 """
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -51,6 +52,9 @@ COALESCE_SECONDS = 3600
 OUTSTANDING = ("queueing", "queued", "uncertain")
 PRE_QUEUE_TERMINAL = ("failed", "refused_owner", "refused_uncertain", "refused_retired", "refused_retirement_unverified")
 INBOX_COLLECTED_BEFORE_RESERVATION = "inbox_collected_before_reservation"
+SUPERSEDED = "a newer wake reservation superseded it"
+COLLECTED = "the recipient collected its inbox before queueing"
+FOLLOWUP_INELIGIBLE = "The follow-up is no longer eligible."
 QUEUED = re.compile(r"Queued message ([0-9a-fA-F-]{36})")
 # ps flattens argv. Match complete UUIDs even next to quotes, option separators,
 # or the colon of a URN, while excluding fragments of longer identifiers.
@@ -67,10 +71,10 @@ RECEIPTS = {"queueing": "saved unread; wake not yet confirmed", "queued": "saved
             "refused_retired": "saved unread; not woken: the chat is retired",
             "refused_retirement_unverified": "saved unread; not woken: retirement settings could not be verified"}
 COALESCED_NOTES = {
-    "queueing": "The earlier wake outcome is still pending.",
+    "queueing": "The shared wake outcome is still pending.",
     "queued": "The signal was queued and the app link was requested. The signal asks the chat to check its inbox.",
-    "uncertain": "The earlier wake outcome is uncertain.",
-    "failed": "The earlier wake failed.",
+    "uncertain": "The shared wake outcome is uncertain.",
+    "failed": "The shared wake failed.",
     "link_uncertain": "The signal was queued. The app link request timed out and its outcome is unknown.",
     "link_failed": "The signal was queued. The app link request failed.",
 }
@@ -245,24 +249,19 @@ def wake_outcome(state, detail):
     return state
 
 
-def _uncollected_messages(db, wake, *, exact_chat=None):
-    # A legacy read covers the literal mailbox spelling. Use the join time for
-    # followers because a partial read can precede a later coalesced send, even
-    # if that sender reserved its message ID before the read.
-    query = ("SELECT m.id FROM message_wakes w JOIN messages m ON m.id=w.message_id "
-             "JOIN wake_signals s ON s.id=w.wake_id "
-             "LEFT JOIN wake_joins j ON j.message_id=m.id "
-             "LEFT JOIN inbox_reads r ON r.chat=m.recipient "
-             "WHERE w.wake_id=? AND m.read_at IS NULL "
-             "AND (r.read_at IS NULL OR r.read_at < max(s.created,m.created,coalesce(j.joined_at,s.created)))")
-    if exact_chat is None:
-        return db.execute(query + " LIMIT 1", (wake,))
-    # Both versions keep the requested address separate from the resolved chat.
-    # A resolved name or a pinned named reply stays with the original refusal.
-    return db.execute(query + " AND w.coalesced=1 AND codex_session_key(m.recipient)=? "
-                      "AND EXISTS (SELECT 1 FROM message_routes mr WHERE mr.message_id=m.id "
-                      "AND codex_session_key(mr.requested_to)=?) ORDER BY m.created,m.id",
-                      (wake, exact_chat, exact_chat))
+# A legacy read covers the literal mailbox spelling. A follower can join
+# after a partial read even if it reserved its message ID before the read.
+UNCOLLECTED = ("m.read_at IS NULL AND (r.read_at IS NULL OR "
+               "r.read_at < max(s.created,m.created,coalesce(j.joined_at,s.created)))")
+EXACT_ROUTE = "codex_session_key(m.recipient)=? AND codex_session_key(mr.requested_to)=?"
+
+
+def _uncollected_messages(db, wake):
+    return db.execute("SELECT 1 FROM message_wakes w JOIN messages m ON m.id=w.message_id "
+                      "JOIN wake_signals s ON s.id=w.wake_id "
+                      "LEFT JOIN wake_joins j ON j.message_id=m.id "
+                      "LEFT JOIN inbox_reads r ON r.chat=m.recipient "
+                      "WHERE w.wake_id=? AND " + UNCOLLECTED + " LIMIT 1", (wake,))
 
 
 def outstanding(db, chat, now):
@@ -449,15 +448,15 @@ def _pending_wake_ineligibility(db, chat, wake, now):
                        (chat, current["created"], current["rowid"]))
     # A later reservation supersedes this one unless it definitely stopped before queueing.
     if any(not _stopped_before_queue(row) for row in newer):
-        return "a newer wake reservation superseded it"
+        return SUPERSEDED
     if db.execute("SELECT 1 FROM codex_inbox_reads WHERE chat=? AND read_at>=?",
                   (chat, current["created"])).fetchone():
-        return "the recipient collected its inbox before queueing"
+        return COLLECTED
     if _uncollected_messages(db, wake).fetchone():
         return None
     unread = db.execute("SELECT 1 FROM message_wakes w JOIN messages m ON m.id=w.message_id "
                         "WHERE w.wake_id=? AND m.read_at IS NULL LIMIT 1", (wake,)).fetchone()
-    return "the recipient collected its inbox before queueing" if unread else "no unread messages remained for this wake"
+    return COLLECTED if unread else "no unread messages remained for this wake"
 
 
 def _initial_wake_ineligibility(db, chat, wake):
@@ -495,7 +494,7 @@ def run_wake(chat, *, requested_to, root, before_queue=None, check_initial_eligi
                                    "retired_name_only": True}
     if before_queue is not None and not before_queue():
         # Older clients need a known terminal state to format the receipt.
-        return "failed", {**detail, "followup_skipped": True, "reason": "The follow-up is no longer eligible."}
+        return "failed", {**detail, "followup_skipped": True, "reason": FOLLOWUP_INELIGIBLE}
     if check_initial_eligibility is not None:
         try:
             reason = check_initial_eligibility()
@@ -534,18 +533,61 @@ def run_wake(chat, *, requested_to, root, before_queue=None, check_initial_eligi
     return "queued", detail
 
 
-def reserve_exact_followup(db, chat, refused_wake, now):
-    """Inside the refusal transaction, move eligible exact-ID sends to one new wake."""
-    if _pending_wake_ineligibility(db, chat, refused_wake, now) is not None:
-        return None
-    exact = _uncollected_messages(db, refused_wake, exact_chat=chat).fetchall()
+def resolve_exact_followers(db, chat, refused_wake, refusal, now):
+    """Resolve exact-ID followers in the transaction that records the name refusal."""
+    # A resolved name or pinned named reply keeps the original refusal.
+    exact = db.execute(
+        "SELECT m.id,s.created,m.read_at,(" + UNCOLLECTED + " AND (c.read_at IS NULL OR c.read_at < s.created)) "
+        "AS uncollected FROM message_wakes w JOIN messages m ON m.id=w.message_id "
+        "JOIN message_routes mr ON mr.message_id=m.id JOIN wake_signals s ON s.id=w.wake_id "
+        "LEFT JOIN wake_joins j ON j.message_id=m.id LEFT JOIN inbox_reads r ON r.chat=m.recipient "
+        "LEFT JOIN codex_inbox_reads c ON c.chat=s.chat "
+        "WHERE w.wake_id=? AND w.coalesced=1 AND " + EXACT_ROUTE + " ORDER BY m.created,m.id",
+        (refused_wake, chat, chat)).fetchall()
     if not exact:
         return None
-    wake = str(uuid.uuid4())
-    db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,NULL)", (wake, chat, now, "queueing"))
+
+    reason = _pending_wake_ineligibility(db, chat, refused_wake, now)
+    unseen = [row["id"] for row in exact if row["uncollected"]]
+    followup = None
+    links = []
+    if unseen and reason is None:
+        followup = str(uuid.uuid4())
+        db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,NULL)", (followup, chat, now, "queueing"))
+        links.extend((followup, index != 0, ident) for index, ident in enumerate(unseen))
+    elif unseen and reason == SUPERSEDED:
+        newer = outstanding(db, chat, now)
+        if newer is not None and newer["state"] != "queueing" and db.execute(
+                "SELECT 1 FROM message_wakes w JOIN messages m ON m.id=w.message_id "
+                "JOIN message_routes mr ON mr.message_id=m.id "
+                "WHERE w.wake_id=? AND w.coalesced=0 AND " + EXACT_ROUTE + " LIMIT 1",
+                (newer["id"], chat, chat)).fetchone():
+            # Preserve legacy sharing for a confirmed queue with an uncertain app link.
+            if newer["state"] not in OUTSTANDING:
+                db.execute("UPDATE wake_signals SET state='uncertain' WHERE id=?", (newer["id"],))
+            links.extend((newer["id"], True, ident) for ident in unseen)
+
+    linked = {ident for _, _, ident in links}
+    skipped = {}
+    for row in exact:
+        if row["id"] in linked:
+            continue
+        why = reason
+        if not row["uncollected"]:
+            why = COLLECTED if row["read_at"] is None else "the recipient acknowledged this message before queueing"
+        skipped.setdefault(why, []).append(row["id"])
+    # Skipped receipts describe work from the old reservation. Keep them behind
+    # it in wake ordering, including for older clients that order only by created.
+    created = math.nextafter(exact[0]["created"], -math.inf)
+    for why, messages in skipped.items():
+        wake = str(uuid.uuid4())
+        detail = {"reason": why, "followup_skipped": True, "queue_attempted": False, "link_attempted": False,
+                  "owner": refusal["owner"], "owner_checked_at": refusal["owner_checked_at"], "finished_at": now}
+        db.execute("INSERT INTO wake_signals VALUES (?,?,?,?,?)", (wake, chat, created, "failed", json.dumps(detail)))
+        links.extend((wake, False, ident) for ident in messages)
     db.executemany("UPDATE message_wakes SET wake_id=?,coalesced=? WHERE message_id=?",
-                   [(wake, index != 0, row["id"]) for index, row in enumerate(exact)])
-    return wake
+                   links)
+    return followup
 
 
 def complete_wake(db, wake, chat, *, requested_to, root, recheck_eligibility=False, check_initial_eligibility=None):
@@ -567,7 +609,7 @@ def complete_wake(db, wake, chat, *, requested_to, root, recheck_eligibility=Fal
         if recover_exact:
             db.execute("BEGIN IMMEDIATE")
         now = time.time()
-        followup = reserve_exact_followup(db, chat, wake, now) if recover_exact else None
+        followup = resolve_exact_followers(db, chat, wake, detail, now) if recover_exact else None
         db.execute("UPDATE wake_signals SET state=?,detail=? WHERE id=?",
                    (state, json.dumps({**detail, "finished_at": now}), wake))
     return followup
@@ -622,7 +664,7 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
     return wake
 
 
-def receipt(db, message_id, read_at):
+def receipt(db, message_id, read_at, *, requested_to, recipient):
     """The wake part of a message receipt, or None when no wake was involved."""
     row = db.execute("SELECT w.coalesced,s.* FROM message_wakes w JOIN wake_signals s ON s.id=w.wake_id "
                      "WHERE w.message_id=?", (message_id,)).fetchone()
@@ -633,20 +675,31 @@ def receipt(db, message_id, read_at):
         return None
     detail = json.loads(row["detail"]) if row["detail"] else {}
     state = wake_outcome(row["state"], detail)
+    if (state == "refused_retired" and detail.get("retired_name_only") and row["coalesced"]
+            and codex_session_key(requested_to) == row["chat"] == codex_session_key(recipient)):
+        # Earlier builds could leave exact followers linked to the name refusal.
+        state = "skipped"
+        detail.pop("retired_name_only")
+        detail.update(followup_skipped=True,
+                      reason="the shared wake used a retired name and no exact-ID wake was associated with this message")
     receipt_text = RECEIPTS.get(state, "saved unread")
     if state == "initial_skipped":
         reason = LEGACY_INITIAL_SKIP_REASONS.get(detail["reason"], detail["reason"])
         receipt_text = "saved unread; not woken: " + reason
+    elif state == "skipped":
+        reason = detail.get("reason", FOLLOWUP_INELIGIBLE)
+        if reason != FOLLOWUP_INELIGIBLE:
+            receipt_text = "saved unread; not woken: " + reason
     wake = {"id": row["id"], "chat": row["chat"], "state": state, "queued_at": row["created"],
             "coalesced": bool(row["coalesced"]), "detail": detail,
             "receipt": "read" if read_at else receipt_text}
     if wake["coalesced"]:
-        note = ["AgentPeers associated this message with an earlier wake and made no separate wake attempt."]
+        note = ["AgentPeers associated this message with a shared wake and made no separate wake attempt."]
         if read_at:
             note.append("The recipient has acknowledged this message.")
         else:
             if state == "initial_skipped":
-                note.append("The earlier wake was skipped because " + reason + ".")
+                note.append("The shared wake was skipped because " + reason + ".")
             elif state in COALESCED_NOTES:
                 note.append(COALESCED_NOTES[state])
             if detail.get("link_attempted") is False:
