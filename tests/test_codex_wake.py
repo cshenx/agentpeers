@@ -797,6 +797,29 @@ class MixedVersionWake(Base):
                 old.ack(message["id"], C)
                 self.assertEqual(self.bridge.get(message["id"])["receipt"], "read")
 
+    def test_legacy_inbox_read_stops_a_reserved_followup_and_can_read_its_receipt(self):
+        fake, pending = Fake(), []
+        alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
+        codex_wake.turn_on(self.bridge.db, C)
+
+        def during_ownership():
+            pending.append(self.send(fake, "mail for the legacy reader", to=alternate))
+            self.set_retirement_registry([{"retired": NAME, "replacement": None}])
+
+        def during_followup():
+            with patch.object(self.legacy.native, "codex_sessions", return_value=[]), self.legacy.Bridge() as old:
+                self.assertIn(pending[0]["id"], {row["id"] for row in old.inbox(alternate, unread=True)})
+
+        self.send_with_pending_named_wake(fake, during_ownership, during_followup=during_followup)
+        self.assertEqual(fake.calls, [])
+        ident = pending[0]["id"]
+        self.assertEqual(self.bridge.get(ident)["wake"]["state"], "skipped")
+        with self.legacy.Bridge() as old:
+            receipt = old.get(ident)
+            self.assertEqual(receipt["receipt"], "saved unread; wake failed, not retried")
+            self.assertFalse(receipt["wake"]["detail"]["queue_attempted"])
+            self.assertEqual(old.ack(ident, alternate)["receipt"], "read")
+
     def assert_shared_wake(self, current, old, old_first, state, fake, receipt):
         writer, follower = (old, current) if old_first else (current, old)
         calls = [self.queue_argv()]
@@ -1217,6 +1240,106 @@ class Concurrency(Base):
         self.assertFalse(exact["detail"]["queue_attempted"])
         self.assertFalse(exact["detail"]["link_attempted"])
         self.assertEqual(fake.calls, [])
+
+    def recover_pending_exact_send(self, fake, during_followup):
+        pending = []
+
+        def during_ownership():
+            pending.append(self.send(fake, "exact send during named ownership"))
+            self.set_retirement_registry([{"retired": NAME, "replacement": None}])
+
+        def during_exact_ownership():
+            with Bridge() as other:
+                reserved = other.get(pending[0]["id"])["wake"]
+                self.assertEqual(reserved["state"], "queueing")
+                self.assertNotEqual(reserved["id"], pending[0]["wake"]["id"])
+                during_followup(other, pending[0]["id"])
+
+        named = self.send_with_pending_named_wake(fake, during_ownership, during_followup=during_exact_ownership)
+        self.assertEqual(named["wake"]["state"], "refused_retired")
+        self.assertEqual(pending[0]["wake"]["id"], named["wake"]["id"])
+        return self.bridge.get(pending[0]["id"])
+
+    def test_reserved_exact_followup_stops_after_opt_out_ack_or_inbox_read(self):
+        def read_inbox(other, ident):
+            self.assertIn(ident, {msg["id"] for msg in other.inbox(C, unread=True)})
+
+        cases = (("opt out", lambda other, _: codex_wake.turn_off(other.db, C)),
+                 ("acknowledge", lambda other, ident: other.ack(ident, C)),
+                 ("read inbox", read_inbox))
+        for action, supersede in cases:
+            with self.subTest(action=action):
+                self.set_retirement_registry([])
+                self.bridge.inbox(C, unread=True)
+                codex_wake.turn_on(self.bridge.db, C)
+                fake = Fake()
+                exact = self.recover_pending_exact_send(fake, supersede)
+                self.assertEqual(fake.calls, [])
+                self.assertEqual(exact["wake"]["state"], "skipped")
+                self.assertFalse(exact["wake"]["detail"]["queue_attempted"])
+                self.assertFalse(exact["wake"]["detail"]["link_attempted"])
+                if action == "acknowledge":
+                    self.assertEqual(exact["receipt"], "read")
+                else:
+                    self.assertIsNone(exact["read_at"])
+                    self.assertIn("not woken", exact["receipt"])
+
+    def test_reserved_exact_followup_does_not_queue_after_a_newer_wake(self):
+        for state in ("queued", "uncertain"):
+            with self.subTest(newer_state=state):
+                self.set_retirement_registry([])
+                self.bridge.inbox(C, unread=True)
+                fake, newer = Fake(), []
+
+                def during_followup(other, ident):
+                    self.assertIn(ident, {msg["id"] for msg in other.inbox(C, unread=True)})
+                    if state == "uncertain":
+                        fake.queue_error = subprocess.TimeoutExpired(self.queue_argv(), 20)
+                    try:
+                        with patch.object(codex_wake, "ownership", return_value={"app": APP}):
+                            newer.append(other.send(A, C, "after the inbox read", "test only", expects="ack"))
+                    finally:
+                        fake.queue_error = None
+
+                exact = self.recover_pending_exact_send(fake, during_followup)
+                calls = [self.queue_argv()]
+                if state == "queued":
+                    calls.append(self.open_argv())
+                self.assertEqual(fake.calls, calls)
+                self.assertEqual(newer[0]["wake"]["state"], state)
+                self.assertNotEqual(newer[0]["wake"]["id"], exact["wake"]["id"])
+                self.assertEqual(exact["wake"]["state"], "skipped")
+                self.assertFalse(exact["wake"]["detail"]["queue_attempted"])
+                follower = self.send(fake, "share the newer wake")["wake"]
+                self.assertTrue(follower["coalesced"])
+                self.assertEqual((follower["id"], follower["state"]), (newer[0]["wake"]["id"], state))
+                self.assertEqual(fake.calls, calls)
+
+    def test_reserved_exact_followup_queues_if_a_coalesced_message_remains_unread(self):
+        commands, joined = Fake(), []
+
+        def fake(argv, **kwargs):
+            if argv == self.queue_argv():
+                with Bridge() as other:
+                    other.db.execute("PRAGMA busy_timeout=0")
+                    # An inbox read can commit after the last check, while the queue call runs.
+                    other.inbox(C, unread=True)
+            return commands(argv, **kwargs)
+
+        def during_followup(other, ident):
+            follower = other.send(A, C, "joined the exact follow-up", "test only", expects="ack")
+            joined.append(follower)
+            self.assertEqual(follower["wake"]["state"], "queueing")
+            self.assertTrue(follower["wake"]["coalesced"])
+            self.assertEqual(other.ack(ident, C)["receipt"], "read")
+            self.assertEqual(commands.calls, [])
+
+        exact = self.recover_pending_exact_send(fake, during_followup)
+        self.assertEqual(exact["receipt"], "read")
+        self.assertEqual(exact["wake"]["state"], "queued")
+        follower = self.bridge.get(joined[0]["id"])["wake"]
+        self.assertEqual((follower["id"], follower["state"]), (exact["wake"]["id"], "queued"))
+        self.assertEqual(commands.calls, [self.queue_argv(), self.open_argv()])
 
     def test_concurrent_sends_queue_one_wake_and_pending_is_not_reported_queued(self):
         release, calls, lock = threading.Event(), [], threading.Lock()

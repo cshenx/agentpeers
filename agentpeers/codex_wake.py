@@ -58,6 +58,7 @@ RECEIPTS = {"queueing": "saved unread; wake not yet confirmed", "queued": "saved
             "link_uncertain": "saved unread; wake queued, app link outcome uncertain after timeout, not retried",
             "link_failed": "saved unread; wake queued but the app link failed, not retried",
             "failed": "saved unread; wake failed, not retried",
+            "skipped": "saved unread; not woken: follow-up no longer eligible",
             "refused_owner": "saved unread; not woken: a separate process owns this chat",
             "refused_uncertain": "saved unread; not woken: who owns this chat could not be verified",
             "refused_retired": "saved unread; not woken: the chat is retired",
@@ -211,7 +212,9 @@ def record_inbox_read(db, chat):
 
 
 def wake_outcome(state, detail):
-    """Distinguish app-link uncertainty from queue uncertainty in receipts."""
+    """Report detailed wake outcomes without changing the stored states older clients read."""
+    if state == "failed" and detail.get("followup_skipped"):
+        return "skipped"
     if detail.get("queued_message") and detail.get("link_attempted"):
         if state == "uncertain":
             return "link_uncertain"
@@ -388,8 +391,8 @@ def ownership(ident):
     return {"app": app["path"], "rollout_held_by_app": [int(p) for p in holders], "app_processes": owners}
 
 
-def run_wake(chat, *, requested_to, root):
-    """Check ownership and retirement, queue WAKE_TEXT, then open the wake link. Never retry.
+def run_wake(chat, *, requested_to, root, before_queue=None):
+    """Check ownership, retirement and any follow-up eligibility before queueing. Never retry.
 
     Every refusal happens before the queue. Nothing runs between the queue and
     the link: the queued signal is already runnable by whatever holds the chat,
@@ -415,6 +418,9 @@ def run_wake(chat, *, requested_to, root):
     if route_key(requested_to) in retired:
         return "refused_retired", {**detail, "reason": "The destination chat is retired.",
                                    "retired_name_only": True}
+    if before_queue is not None and not before_queue():
+        # Older clients need a known terminal state to format the receipt.
+        return "failed", {**detail, "followup_skipped": True, "reason": "The follow-up is no longer eligible."}
     detail.update(queue_attempted=True, codex=binary)
     try:
         result = subprocess.run([binary, "queue", "--thread", ident, "--message", WAKE_TEXT],
@@ -446,12 +452,16 @@ def run_wake(chat, *, requested_to, root):
     return "queued", detail
 
 
+def reservation_eligible(db, chat, wake, now):
+    """Check a pending wake against the current mailbox and opt-in in one transaction."""
+    current = outstanding(db, chat, now)
+    return current is not None and current["id"] == wake and current["state"] == "queueing" and enabled(db, chat)
+
+
 def reserve_exact_followup(db, chat, refused_wake, now):
     """Inside the refusal transaction, move eligible exact-ID sends to one new wake."""
-    current = outstanding(db, chat, now)
-    if (current is None or current["id"] != refused_wake or current["state"] != "queueing"
-            or not enabled(db, chat)):
-        return None  # An inbox read, newer wake, or opt-out may have superseded this wake.
+    if not reservation_eligible(db, chat, refused_wake, now):
+        return None
     # Both versions record the requested address separately from the resolved chat.
     # A resolved name or a pinned named reply must stay with the original refusal.
     exact = db.execute("SELECT m.id FROM message_wakes w JOIN messages m ON m.id=w.message_id "
@@ -468,9 +478,16 @@ def reserve_exact_followup(db, chat, refused_wake, now):
     return wake
 
 
-def complete_wake(db, wake, chat, *, requested_to, root):
+def complete_wake(db, wake, chat, *, requested_to, root, recheck_eligibility=False):
+    def eligible():
+        # Release the mailbox snapshot before calling the external queue.
+        with db:
+            db.execute("BEGIN")
+            return reservation_eligible(db, chat, wake, time.time())
+
     try:
-        state, detail = run_wake(chat, requested_to=requested_to, root=root)
+        state, detail = run_wake(chat, requested_to=requested_to, root=root,
+                                 before_queue=eligible if recheck_eligibility else None)
     except Exception as exc:  # Never let a wake failure change the stored message.
         state, detail = "uncertain", {"reason": "wake outcome unknown: " + str(exc)}
     recover_exact = (state == "refused_retired" and detail.get("retired_name_only")
@@ -509,8 +526,8 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
     followup = complete_wake(db, wake, chat, requested_to=requested_to, root=root)
     if followup is not None:
         # Only the owner of the refused wake can reserve this attempt. It uses
-        # the exact chat ID and rechecks ownership and retirement before queueing.
-        complete_wake(db, followup, chat, requested_to=chat, root=root)
+        # the exact chat ID and checks current eligibility after ownership and retirement.
+        complete_wake(db, followup, chat, requested_to=chat, root=root, recheck_eligibility=True)
     return wake
 
 
