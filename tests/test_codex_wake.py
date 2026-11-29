@@ -78,6 +78,7 @@ class Base(unittest.TestCase):
         self.bridge = Bridge()
         self.patches = [patch.object(native, "send_codex", side_effect=no_route()),
                         patch.object(native, "codex_sessions", return_value=[]),
+                        patch.object(native, "claude_sessions", return_value=[]),
                         patch.object(native, "receive_route", return_value={"session_id": A, "status": "available"}),
                         patch.object(codex_wake.platform, "system", return_value="Darwin"),
                         patch.object(codex_wake, "queue_binary", return_value="/fixture/codex"),
