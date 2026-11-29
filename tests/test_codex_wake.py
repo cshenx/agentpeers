@@ -779,6 +779,7 @@ class MixedVersionWake(Base):
 
         with patch.object(old_native, "send_codex", side_effect=unavailable), \
              patch.object(old_native, "codex_sessions", return_value=[]), \
+             patch.object(old_native, "claude_sessions", return_value=[]), \
              patch.object(old_native, "receive_route", return_value={"session_id": A, "status": "available"}), \
              patch.object(old_wake, "ownership", side_effect=AssertionError("legacy send must coalesce")):
             named = self.send_with_pending_named_wake(fake, during_ownership, during_followup=during_followup)
