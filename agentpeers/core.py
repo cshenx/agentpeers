@@ -472,12 +472,14 @@ class Bridge:
         # Name addressing opts this conversation into native-name continuity.
         sender_name = name_for(sender, rows) if by_name or (original and original["recipient_name"]) else None
         if fallback_failure is not None:
-            detail = {"reason": "Saved to the original sender's exact mailbox (" + recipient + "). "
+            # Older readers compare the stored mailbox address literally.
+            mailbox_recipient = original["sender"]
+            detail = {"reason": "Saved to the original sender's exact mailbox (" + mailbox_recipient + "). "
                                 "Automatic delivery unavailable. " + fallback_failure["reason"],
                       "route_failure": fallback_failure}
             with self.db:
                 self.db.execute("UPDATE messages SET recipient=?,status='unavailable',detail=? WHERE id=?",
-                                (recipient, json.dumps(detail), ident))
+                                (mailbox_recipient, json.dumps(detail), ident))
                 self.db.execute("UPDATE message_routes SET sender_name=? WHERE message_id=?", (sender_name, ident))
             codex_wake.after_unavailable(self.db, ident, recipient, expects, reply_to,
                                          requested_to=requested_to, root=self.root)

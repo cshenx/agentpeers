@@ -12,6 +12,7 @@ from agentpeers.mcp import dispatch
 from agentpeers.setup import start_probe
 
 C = 'codex:' + str(uuid.uuid4())
+C_ALTERNATE = 'codex:' + uuid.UUID(C[6:]).hex.upper()
 C2 = 'codex:' + str(uuid.uuid4())
 A = 'claude:' + str(uuid.uuid4())
 A2 = 'claude:' + str(uuid.uuid4())
@@ -104,7 +105,7 @@ class NamedJourney(unittest.TestCase):
         inspected = {'version': '26.1117.31558', 'path': '/fixture/ChatGPT.app'}
         for error, app, code, sender in (
                 (ConnectionRefusedError('fixture'), None, 'desktop_connection_unavailable', C),
-                (FileNotFoundError('fixture'), inspected, 'desktop_ipc_unsupported', 'codex:' + uuid.UUID(C[6:]).hex)):
+                (FileNotFoundError('fixture'), inspected, 'desktop_ipc_unsupported', C_ALTERNATE)):
             with self.subTest(code=code):
                 self.codex[:] = [session(C, 'builder')]
                 request = self.bridge.send(sender, 'reviewer', 'check', SCOPE, decision_id='fixture decision')
@@ -117,7 +118,7 @@ class NamedJourney(unittest.TestCase):
                     wake.assert_called_once_with(C, requested_to='builder', root=self.bridge.root)
 
                 self.assertEqual(reply['requested_to'], 'builder')
-                self.assertEqual(reply['recipient'], C)
+                self.assertEqual(reply['recipient'], sender)
                 self.assertIsNone(reply['recipient_name'])
                 self.assertEqual(reply['reply_to'], request['id'])
                 self.assertEqual(reply['scope'], SCOPE)
@@ -129,6 +130,7 @@ class NamedJourney(unittest.TestCase):
                 self.assertTrue(reply['local_recipient_verified'])
                 self.assertEqual(reply['detail']['route_failure']['code'], code)
                 self.assertEqual(reply['wake']['state'], 'queued')
+                self.assertEqual(reply['wake']['chat'], C)
                 self.assertEqual(reply['receipt'], 'saved unread; wake queued')
                 parent = self.bridge.get(request['id'])
                 self.assertEqual(parent['read_by'], A)
@@ -141,16 +143,19 @@ class NamedJourney(unittest.TestCase):
                 status = dispatch('message_status', {'id': reply['id']}, actor=C2)
                 self.assertEqual(status['body'], 'done')
                 self.assertIsNone(status['read_at'])
+                self.assertEqual(self.bridge.inbox(C, unread=True)[0]['id'], reply['id'])
                 self.assertEqual(self.bridge.inbox(sender, unread=True)[0]['id'], reply['id'])
                 read = self.bridge.ack(reply['id'], sender)
                 self.assertEqual(read['delivery'], 'read')
+                self.assertEqual(read['read_by'], sender)
                 self.assertEqual(read['transport_status'], 'unavailable')
                 self.assertEqual(read['replacement'], {})
                 self.assertIn('Read from the mailbox', read['delivery_note'])
         self.mocks[2].assert_not_called()
 
     def test_named_reply_outage_does_not_override_duplicates_or_replacements(self):
-        request = self.bridge.send(C, 'reviewer', 'check', SCOPE)
+        request = self.bridge.send(C_ALTERNATE, 'reviewer', 'check', SCOPE)
+        self.assertEqual(request['sender_name'], 'builder')
         original = session(C, 'builder', 'desktop-or-stored')
         replacement = session(C2, 'builder', 'desktop-or-stored')
         for rows in ([original, replacement], [replacement]):
