@@ -168,13 +168,13 @@ class Bridge:
         if collected_before_reservation or detail.get(codex_wake.INBOX_COLLECTED_BEFORE_QUEUE) is True:
             if collected_before_reservation:
                 result["receipt"] = ("read" if result["read_at"] else
-                                     "no wake queued because the recipient already collected the message")
+                                     "no wake queued because an inbox check selected the message")
             when = "before wake reservation" if collected_before_reservation else "before queueing"
             skipped = (collected_before_reservation or
                        (wake and wake.get("detail", {}).get("queue_attempted") is False))
             acknowledgment = ("The recipient has acknowledged it." if result["read_at"] else
-                              "Acknowledgment is still pending.")
-            collection_note = (f"The recipient collected the message from its AgentPeers inbox {when}. "
+                              "Client receipt is unconfirmed. Acknowledgment is still pending.")
+            collection_note = (f"An AgentPeers inbox check selected this message for its response {when}. "
                                + ("AgentPeers skipped queueing a wake signal. " if skipped else "") + acknowledgment +
                                " Task completion requires separate evidence.")
             result["delivery_note"] = "Automatic delivery was unavailable. " + collection_note + " Do not resend."
@@ -271,7 +271,8 @@ class Bridge:
                 **({"return_route_note": result["return_route_note"]} if "return_route_note" in result else {}),
                 **result}
 
-    def inbox(self, actor, unread=False):
+    def inbox(self, actor, unread=False, *, prepare=None):
+        """Prepare the result before recording selection. The caller writes it after commit."""
         if not isinstance(unread, bool):
             raise ValueError("unread must be true or false")
         key = codex_session_key(actor)
@@ -287,10 +288,10 @@ class Bridge:
                 pass
         select = ("SELECT m.id,m.created FROM messages m LEFT JOIN message_routes r ON r.message_id=m.id "
                   "WHERE m.recipient<>'' AND (codex_session_key(m.recipient)=? OR r.recipient_name=?)")
-        # Every unread message is returned, with no cap, plus the 100 newest
-        # when read ones are wanted too, so one read collects the whole mailbox
-        # (each message is at most 32,000 bytes). Selecting and recording the
-        # read in one write transaction orders it against concurrent sends.
+        # Select all unread messages and, for a full inbox, the 100 newest
+        # messages as well. Prepare the response in the same write transaction
+        # so a failed render leaves no wake evidence and the watermarks cover
+        # only messages visible to this inbox check.
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             chosen = {row[0]: row[1] for row in self.db.execute(
@@ -298,9 +299,11 @@ class Bridge:
             if not unread:
                 chosen.update((row[0], row[1]) for row in self.db.execute(
                     select + " ORDER BY m.created DESC LIMIT 100", (key, owned)))
-            codex_wake.record_inbox_read(self.db, key, chosen)
-        ordered = sorted(chosen, key=lambda ident: chosen[ident], reverse=True)
-        return [{"authority": AUTHORITY, **self.get(ident)} for ident in ordered]
+            ordered = sorted(chosen, key=lambda ident: chosen[ident], reverse=True)
+            rows = [{"authority": AUTHORITY, **self.get(ident)} for ident in ordered]
+            response = rows if prepare is None else prepare(rows)
+            codex_wake.record_inbox_selection(self.db, key, chosen)
+        return response
 
     def can_receive(self, row, actor, resolved_names=None):
         if not row["recipient"]:

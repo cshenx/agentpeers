@@ -134,7 +134,7 @@ def validate_arguments(name, args):
             raise InvalidArguments(str(exc), ["to"]) from exc
 
 
-def dispatch(name, args, actor=None):
+def dispatch(name, args, actor=None, *, prepare_inbox=None):
     validate_arguments(name, args)
     if name in ('register_research_handoff', 'pair_research_chat', 'read_research_question', 'answer_research_question', 'close_research_handoff'):
         if actor is not None and args.get('sender') not in (None, actor):
@@ -205,7 +205,7 @@ def dispatch(name, args, actor=None):
         if name == "acknowledge_many":
             return bridge.ack_many(args["ids"], sender)
         if name == "inbox":
-            return bridge.inbox(sender, unread=args.get("unread", False))
+            return bridge.inbox(sender, unread=args.get("unread", False), prepare=prepare_inbox)
 
 
 def serve(actor=None):
@@ -224,6 +224,11 @@ def serve(actor=None):
             if "id" not in request:
                 continue
             method = request.get("method")
+            response = None
+
+            def encode_result(result):
+                return json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result})
+
             if method == "initialize":
                 result = {"protocolVersion": request.get("params", {}).get("protocolVersion", "2024-11-05"),
                           "capabilities": {"tools": {}},
@@ -253,8 +258,14 @@ def serve(actor=None):
                             raise ValueError("request identity differs from this server's bound session")
                         if actor is None:
                             observed = requested
-                    output = dispatch(params["name"], params.get("arguments", {}), observed)
-                    result = {"content": [{"type": "text", "text": json.dumps(output, ensure_ascii=False)}]}
+                    def encode_tool_output(output):
+                        return encode_result({"content": [{"type": "text", "text": json.dumps(output, ensure_ascii=False)}]})
+
+                    name, arguments = params["name"], params.get("arguments", {})
+                    if name == "inbox":
+                        response = dispatch(name, arguments, observed, prepare_inbox=encode_tool_output)
+                    else:
+                        response = encode_tool_output(dispatch(name, arguments, observed))
                 except InvalidArguments as exc:
                     failure = exc.result()
                     result = {"isError": True, "content": [{"type": "text", "text": json.dumps(failure)}],
@@ -265,7 +276,7 @@ def serve(actor=None):
                 print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
                                   "error": {"code": -32601, "message": "Method not found"}}), flush=True)
                 continue
-            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+            print(encode_result(result) if response is None else response, flush=True)
         except (ValueError, KeyError, TypeError):
             print(json.dumps({"jsonrpc": "2.0", "id": None,
                               "error": {"code": -32700, "message": "Invalid request"}}), flush=True)

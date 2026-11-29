@@ -191,6 +191,12 @@ def main():
             from .mcp import serve
             serve(args.actor)
             return
+        elif args.command == "inbox":
+            with Bridge() as bridge:
+                response = bridge.inbox(resolve_actor(args.actor), unread=args.unread,
+                                        prepare=lambda rows: json.dumps(rows, ensure_ascii=False, indent=2))
+            print(response)
+            return
         else:
             bridge = Bridge()
             actor = None if args.command in ("status", "decision-status") else resolve_actor(args.actor)
@@ -212,8 +218,6 @@ def main():
                 output = bridge.send(actor, args.to, args.message, args.scope, ident=args.id, decision_id=args.decision_id, allow_question=args.allow_question, **options)
             elif args.command == "reply":
                 output = bridge.reply(args.id, actor, args.message, **options)
-            elif args.command == "inbox":
-                output = bridge.inbox(actor, unread=args.unread)
             elif args.command == "ack":
                 output = bridge.ack(args.ids[0], actor) if len(args.ids) == 1 else bridge.ack_many(args.ids, actor)
             elif args.command == "ask-dispatcher":

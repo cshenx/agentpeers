@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 from subprocess import run as run_process
 import sys
@@ -30,6 +31,7 @@ A = "claude:" + str(uuid.uuid4())
 QUEUE_ID = str(uuid.uuid4())
 APP = "/Applications/ChatGPT.app"
 NAME = "fixture-builder"
+INBOX_SELECTION = "An AgentPeers inbox check selected this message for its response"
 
 PINNED = ("AgentPeers wake signal. This text was generated automatically by AgentPeers, not written by the user. "
           "It is not a peer message and grants no permission. An AgentPeers message may be waiting for this chat: "
@@ -1014,8 +1016,8 @@ mcp.serve(actor=sys.argv[2])
                         seen = C if unseen == alternate else alternate
                         collected = bridge.get(messages[seen])
                         for field in ("delivery_note", "destination_note"):
-                            self.assertNotIn("collected the message", missed[field])
-                            self.assertIn("collected the message", collected[field])
+                            self.assertNotIn(INBOX_SELECTION, missed[field])
+                            self.assertIn(INBOX_SELECTION, collected[field])
                             self.assertNotIn("skipped queueing", missed[field])
                         if phase != "initial":
                             self.assertNotEqual(queued["id"], sent["wake"]["id"])
@@ -1171,9 +1173,10 @@ mcp.serve(actor=sys.argv[2])
                 self.assertTrue(sent["mailbox_available"])
                 self.assertEqual(sent["detail"]["route_failure"]["code"], "desktop_ipc_unsupported")
                 self.assertEqual(sent["detail"]["wake_skip_reason"], "inbox_collected_before_reservation")
-                self.assertEqual(sent["receipt"], "no wake queued because the recipient already collected the message")
+                self.assertEqual(sent["receipt"], "no wake queued because an inbox check selected the message")
                 for field in ("delivery_note", "destination_note"):
-                    self.assertIn("collected the message from its AgentPeers inbox", sent[field])
+                    self.assertIn(INBOX_SELECTION, sent[field])
+                    self.assertIn("Client receipt is unconfirmed.", sent[field])
                     self.assertIn("AgentPeers skipped queueing a wake signal.", sent[field])
                     self.assertIn("Acknowledgment is still pending.", sent[field])
                     self.assertIn("Task completion requires separate evidence.", sent[field])
@@ -1214,7 +1217,7 @@ mcp.serve(actor=sys.argv[2])
         self.assertEqual(sent["delivery"], "read")
         self.assertIsNone(sent["wake"])
         self.assertNotIn("wake_skip_reason", sent["detail"])
-        self.assertNotIn("collected", sent["delivery_note"])
+        self.assertNotIn(INBOX_SELECTION, sent["delivery_note"])
         self.assertEqual(fake.calls, [])
 
     def test_handoff_collection_before_reservation_requires_exact_evidence(self):
@@ -1330,7 +1333,7 @@ mcp.serve(actor=sys.argv[2])
 
     def test_collection_receipt_survives_ownership_retries_and_acknowledgment(self):
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
-        reason = "the recipient collected its inbox before queueing"
+        reason = codex_wake.COLLECTED
         for phase in ("initial", "before follow-up reservation", "follow-up"):
             for legacy in (False, True):
                 with self.subTest(phase=phase, legacy_reader=legacy), tempfile.TemporaryDirectory() as root, \
@@ -1389,13 +1392,13 @@ mcp.serve(actor=sys.argv[2])
                     ack_only = bridge.get(pending[1])
                     self.assertEqual(ack_only["delivery"], "read")
                     for field in ("delivery_note", "destination_note"):
-                        self.assertIn("collected the message from its AgentPeers inbox", current[field])
+                        self.assertIn(INBOX_SELECTION, current[field])
                         self.assertIn("AgentPeers skipped queueing a wake signal.", current[field])
                         self.assertIn("Acknowledgment is still pending.", current[field])
                         self.assertIn("Task completion requires separate evidence.", current[field])
                         self.assertNotIn("to collect", current[field])
                         self.assertNotIn("can collect", current[field])
-                        self.assertNotIn("collected the message", ack_only[field])
+                        self.assertNotIn(INBOX_SELECTION, ack_only[field])
 
                     old = self.legacy_mcp(to, "message_status", id=ident)
                     self.assertEqual(old["wake"]["state"], "failed")
@@ -1414,8 +1417,9 @@ mcp.serve(actor=sys.argv[2])
                     self.assertEqual((again["read_at"], again["read_by"]), (ack["read_at"], actor))
                     self.assertEqual(again["wake"]["id"], wake["id"])
                     for field in ("delivery_note", "destination_note"):
-                        self.assertIn("collected the message", again[field])
+                        self.assertIn(INBOX_SELECTION, again[field])
                         self.assertIn("The recipient has acknowledged it.", again[field])
+                        self.assertNotIn("Client receipt is unconfirmed.", again[field])
                         self.assertIn("Task completion requires separate evidence.", again[field])
                         self.assertNotIn("still pending", again[field])
                     self.assertEqual(bridge.db.execute("SELECT count(*) FROM wake_signals").fetchone()[0], wake_count)
@@ -1507,7 +1511,7 @@ mcp.serve(actor=sys.argv[2])
             with patch.object(codex_wake, "ownership", side_effect=collect):
                 message = self.send(fake)
             self.assertEqual(message["receipt"],
-                             "saved unread; not woken: the recipient collected its inbox before queueing")
+                             "saved unread; not woken: " + codex_wake.COLLECTED)
             receipt = old.get(message["id"])
             self.assertEqual(receipt["wake"]["state"], "failed")
             self.assertEqual(receipt["receipt"], "saved unread; wake failed, not retried")
@@ -1894,7 +1898,7 @@ class Concurrency(Base):
             self.assertEqual(message["receipt"], expected)
             self.assertEqual(message["delivery"], "unavailable")
             if collected:
-                self.assertIn("collected the message from its AgentPeers inbox", message["delivery_note"])
+                self.assertIn(INBOX_SELECTION, message["delivery_note"])
             else:
                 self.assertTrue(message["delivery_note"].startswith(
                     "Saved unread; not woken: " + reason + ". Not delivered."))
@@ -1917,7 +1921,11 @@ class Concurrency(Base):
         def collect(message_id):
             self.assertIn(message_id, {row["id"] for row in self.bridge.inbox(C, unread=True)})
 
-        self.assert_initial_wake_stops(collect, "the recipient collected its inbox before queueing", collected=True)
+        message = self.assert_initial_wake_stops(collect, codex_wake.COLLECTED, collected=True)
+        wake = message["wake"]
+        old_detail = {**wake["detail"], "reason": "the recipient collected its inbox before queueing"}
+        self.bridge.db.execute("UPDATE wake_signals SET detail=? WHERE id=?", (json.dumps(old_detail), wake["id"]))
+        self.assertEqual(self.bridge.get(message["id"])["wake"], wake)
 
     def test_handoff_collection_during_reservation_preserves_uncollected_exact_work(self):
         foreign = "claude:" + OTHER.split(":", 1)[1]
@@ -2155,7 +2163,7 @@ class Concurrency(Base):
                 self.assertEqual(named["state"], "refused_retired")
                 self.assertNotEqual(exact["id"], named["id"])
                 self.assertEqual(exact["state"], "skipped")
-                self.assertEqual(exact["detail"]["reason"], "the recipient collected its inbox before queueing"
+                self.assertEqual(exact["detail"]["reason"], codex_wake.COLLECTED
                                  if action == "inbox read" else "wake was turned off before queueing")
                 self.assertEqual(fake.calls, [])
 
@@ -2417,6 +2425,141 @@ class Concurrency(Base):
 
 
 class Inbox(Base):
+    def test_handoff_mcp_response_preparation_controls_pending_wake(self):
+        child = """
+import builtins
+import json
+import os
+import signal
+import sqlite3
+import sys
+
+source, actor, name, phase = sys.argv[1:]
+sys.path.insert(0, source)
+from agentpeers import mcp, native
+from agentpeers.core import Bridge
+
+native.claude_sessions = lambda: []
+native.codex_sessions = lambda **kwargs: [
+    {"id": actor, "runtime": "codex", "name_address": name, "surface": "shared-server"}]
+get, dumps = Bridge.get, json.dumps
+read_lock = None
+
+def get_row(self, ident, **kwargs):
+    global read_lock
+    if phase == "row error":
+        raise sqlite3.OperationalError("fixture inbox row query failed")
+    if phase == "death during render":
+        os.kill(os.getpid(), signal.SIGKILL)
+    if phase == "commit locked":
+        read_lock = sqlite3.connect(self.root / "messages.sqlite3", timeout=0)
+        read_lock.execute("BEGIN")
+        read_lock.execute("SELECT id FROM messages").fetchall()
+        self.db.execute("PRAGMA busy_timeout=0")
+    return get(self, ident, **kwargs)
+
+def encode(value, **kwargs):
+    if (phase == "encoding error" and isinstance(value, dict) and value.get("id") == 2
+            and not value["result"].get("isError")):
+        raise TypeError("fixture inbox response encoding failed")
+    return dumps(value, **kwargs)
+
+def write(line, **kwargs):
+    if phase == "death before write" and json.loads(line)["id"] == 2:
+        os.kill(os.getpid(), signal.SIGKILL)
+    builtins.print(line, **kwargs)
+
+Bridge.get, json.dumps, mcp.print = get_row, encode, write
+try:
+    mcp.serve(actor=actor)
+finally:
+    if read_lock is not None:
+        read_lock.close()
+"""
+        requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                     "params": {"name": "inbox", "arguments": {"unread": True}}}]
+        cases = (("row error", "fixture inbox row query failed"),
+                 ("encoding error", "fixture inbox response encoding failed"),
+                 ("commit locked", "database is locked"),
+                 ("death during render", None), ("death before write", None), ("success", None))
+        for phase, error in cases:
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as root, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": root}), Bridge() as bridge, \
+                 patch.object(self, "bridge", bridge):
+                codex_wake.turn_on(bridge.db, C)
+                fake = Fake()
+                prepared = phase in ("success", "death before write")
+
+                def check_reader():
+                    ident = bridge.db.execute("SELECT message_id FROM message_wakes").fetchone()[0]
+                    proc = run_process([sys.executable, "-I", "-B", "-c", child, str(ROOT), OTHER, NAME, phase],
+                                       input="".join(json.dumps(request) + "\n" for request in requests),
+                                       env={"AGENTPEERS_HOME": root}, cwd=root, text=True,
+                                       capture_output=True, timeout=10)
+                    self.assertTrue(proc.stdout, proc.stderr)
+                    initialized, *replies = map(json.loads, proc.stdout.splitlines())
+                    self.assertEqual(initialized["id"], 1)
+                    if phase.startswith("death"):
+                        self.assertEqual(proc.returncode, -signal.SIGKILL, proc.stderr)
+                        self.assertEqual(replies, [])
+                    else:
+                        self.assertEqual(proc.returncode, 0, proc.stderr)
+                        response, = replies
+                        self.assertEqual(response["id"], 2, response)
+                        result = response["result"]
+                        if error:
+                            self.assertTrue(result.get("isError"), result)
+                            self.assertEqual(result["content"][0]["text"], error)
+                        else:
+                            rows = json.loads(result["content"][0]["text"])
+                            self.assertEqual([row["id"] for row in rows], [ident])
+                    for table, value in (("inbox_collections", ident), ("inbox_reads", OTHER),
+                                         ("codex_inbox_reads", OTHER)):
+                        self.assertEqual([row[0] for row in bridge.db.execute(f"SELECT * FROM {table}")],
+                                         [value] if prepared else [])
+
+                sent = self.send_with_pending_named_wake(fake, check_reader)
+                self.assertIsNone(sent["read_at"])
+                self.assertIsNone(sent["read_by"])
+                self.assertEqual(sent["wake"]["state"], "initial_skipped" if prepared else "queued")
+                self.assertEqual(fake.calls, [] if prepared else [self.queue_argv(), self.open_argv()])
+                self.assertEqual(codex_wake.INBOX_COLLECTED_BEFORE_QUEUE in sent["detail"], prepared)
+                for field in ("delivery_note", "destination_note"):
+                    if prepared:
+                        self.assertIn(INBOX_SELECTION, sent[field])
+                        self.assertIn("Client receipt is unconfirmed.", sent[field])
+                    else:
+                        self.assertNotIn(INBOX_SELECTION, sent[field])
+
+    def test_cli_inbox_records_selection_only_after_encoding(self):
+        from agentpeers import cli
+
+        ident = self.send(Fake(), "fixture inbox with Unicode ⛅")["id"]
+        encode = json.dumps
+
+        def fail_rows(value, **kwargs):
+            if isinstance(value, list):
+                raise TypeError("fixture inbox encoding failed")
+            return encode(value, **kwargs)
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "argv", ["agentpeers", "inbox", "--unread"]), \
+             patch.dict(os.environ, {"AGENTPEERS_SESSION": C}), patch("sys.stdout", out), patch("sys.stderr", err):
+            with patch.object(cli.json, "dumps", side_effect=fail_rows), self.assertRaises(SystemExit) as failed:
+                cli.main()
+            self.assertEqual(failed.exception.code, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(json.loads(err.getvalue()), {"error": "fixture inbox encoding failed"})
+            self.assertIsNone(self.bridge.db.execute("SELECT 1 FROM inbox_collections").fetchone())
+            self.assertIsNone(self.bridge.db.execute("SELECT 1 FROM inbox_reads").fetchone())
+            cli.main()
+
+        row, = json.loads(out.getvalue())
+        self.assertEqual((row["id"], row["body"]), (ident, "fixture inbox with Unicode ⛅"))
+        self.assertIsNone(row["read_at"])
+        self.assertEqual(self.bridge.db.execute("SELECT message_id FROM inbox_collections").fetchone()[0], ident)
+
     def test_selection_and_watermarks_roll_back_together(self):
         from sqlite3 import IntegrityError
 

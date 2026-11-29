@@ -54,7 +54,7 @@ PRE_QUEUE_TERMINAL = ("failed", "refused_owner", "refused_uncertain", "refused_r
 INBOX_COLLECTED_BEFORE_RESERVATION = "inbox_collected_before_reservation"
 INBOX_COLLECTED_BEFORE_QUEUE = "inbox_collected_before_queue"
 SUPERSEDED = "a newer wake reservation superseded it"
-COLLECTED = "the recipient collected its inbox before queueing"
+COLLECTED = "an inbox check covered the pending messages before queueing"
 FOLLOWUP_INELIGIBLE = "The follow-up is no longer eligible."
 QUEUED = re.compile(r"Queued message ([0-9a-fA-F-]{36})")
 # ps flattens argv. Match complete UUIDs even next to quotes, option separators,
@@ -221,8 +221,8 @@ def annotate(sessions):
     return sessions
 
 
-def record_inbox_read(db, chat, message_ids):
-    """Record collection in the same write transaction as the inbox selection."""
+def record_inbox_selection(db, chat, message_ids):
+    """Record a prepared inbox selection in its write transaction."""
     now = time.time()
     # Keep the legacy watermark for old senders. They also write it, so even a
     # canonical key there cannot prove that the read included other spellings.
@@ -252,7 +252,7 @@ def wake_outcome(state, detail):
     return state
 
 
-# Legacy watermarks cover literal spellings; recorded selections prove handoff collection.
+# Legacy watermarks cover literal spellings. A handoff requires a per-message selection.
 COLLECTION_START = "max(s.created,m.created,coalesce(j.joined_at,s.created))"
 INBOX_SELECTED = "EXISTS (SELECT 1 FROM inbox_collections i WHERE i.message_id=m.id)"
 UNCOLLECTED = "m.read_at IS NULL AND NOT " + INBOX_SELECTED + " AND (r.read_at IS NULL OR r.read_at < " + COLLECTION_START + ")"
@@ -669,7 +669,7 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, requested_to, 
             (chat, message_id, assigned_at, assigned_at)).fetchone()
         if already_seen:
             # Acknowledgment also suppresses wake. An unacknowledged match
-            # here has inbox collection evidence.
+            # here has inbox selection evidence.
             if already_seen["read_at"] is None:
                 # Keep the reason with the message since no wake was reserved.
                 detail = json.loads(already_seen["detail"] or "{}")
@@ -707,6 +707,8 @@ def receipt(db, message_id, read_at, *, requested_to, recipient):
                     "saved unread; not woken: no reply expected"}
         return None
     detail = json.loads(row["detail"]) if row["detail"] else {}
+    if detail.get("reason") == "the recipient collected its inbox before queueing":
+        detail["reason"] = COLLECTED
     state = wake_outcome(row["state"], detail)
     if (state == "refused_retired" and detail.get("retired_name_only") and row["coalesced"]
             and codex_session_key(requested_to) == row["chat"] == codex_session_key(recipient)):
