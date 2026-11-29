@@ -891,14 +891,17 @@ class WakeOnSend(Base):
 
 
 class LaunchOverlap(Base):
-    def test_inbox_after_claim_checks_pre_exec_and_ownership_scan_overlap(self):
-        cases = (("postclaim", "queued", "queued", "initial_skipped", False),
-                 ("postclaim", "queue rejection", "failed", "queued", False),
-                 ("queue-child", "queued", "queued", "queued", False),
-                 ("queue-child", "queued", "queued", "initial_skipped", True),
-                 ("opening", "queued", "queued", "queued", False))
-        for point, outcome, old_state, new_state, scan_queue in cases:
-            with self.subTest(point=point, outcome=outcome, scan_queue=scan_queue), \
+    def test_inbox_after_claim_checks_when_the_earlier_queue_returned(self):
+        cases = (("postclaim", "queued", "queued", "initial_skipped", False, False),
+                 ("postclaim", "queue rejection", "failed", "queued", False, False),
+                 ("queue-child", "queued", "queued", "initial_skipped", False, False),
+                 ("queue-child", "queued", "queued", "initial_skipped", False, True),
+                 ("queue-child", "queue rejection", "failed", "queued", False, False),
+                 ("queue-child", "queue killed", "uncertain", "initial_skipped", False, False),
+                 ("queue-child", "queued", "queued", "initial_skipped", True, False),
+                 ("opening", "queued", "queued", "queued", False, False))
+        for point, outcome, old_state, new_state, scan_queue, while_opening in cases:
+            with self.subTest(point=point, outcome=outcome, scan_queue=scan_queue, while_opening=while_opening), \
                  tempfile.TemporaryDirectory() as directory, \
                  patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
                  ThreadPoolExecutor(max_workers=2) as workers:
@@ -907,11 +910,16 @@ class LaunchOverlap(Base):
                 effects_file = root / "queue-effects.jsonl"
                 release_older = root / f"{older_id}.release-{point}"
                 release_newer = root / f"{newer_id}.release1"
+                release_open = root / f"{older_id}.release-opening"
                 codex_wake.turn_on(bridge.db, C)
                 if scan_queue:
                     self.create_fixture_rollout(root)
-                older = workers.submit(self.fixture_send, root, older_id, C, gates=f"real-queue,{point}",
-                                       outcome=outcome)
+                old_gates = f"real-queue,{point}"
+                if point == "queue-child" and not scan_queue:
+                    old_gates += ",before-enqueue"
+                if while_opening:
+                    old_gates += ",opening"
+                older = workers.submit(self.fixture_send, root, older_id, C, gates=old_gates, outcome=outcome)
                 try:
                     self.wait_for_fixture_gate(root, older_id, point, older)
                     first = bridge.get(older_id)["wake"]
@@ -930,23 +938,43 @@ class LaunchOverlap(Base):
                     self.assertLess(checked_at, second["queued_at"])
                     self.assertEqual(bridge.db.execute("SELECT earlier_wake_id FROM wake_queue_overlaps WHERE wake_id=?",
                                                        (second["id"],)).fetchone() is not None, point == "postclaim")
-                    self.assertEqual(effects_file.exists(), point != "postclaim")
-                    if outcome == "queue rejection" or scan_queue:
+                    self.assertEqual(effects_file.exists(), point == "opening" or scan_queue)
+                    if (point == "postclaim" and outcome == "queue rejection") or scan_queue:
                         release_newer.touch()
                         self.wait_for_fixture_gate(root, newer_id, "waiting", newer)
                         self.assertEqual(effects_file.exists(), scan_queue)
                     release_older.touch()
-                    self.assertEqual(older.result(timeout=10)["wake"]["state"], old_state)
+                    if while_opening:
+                        self.wait_for_fixture_gate(root, older_id, "opening", older)
+                        release_newer.touch()
+                        self.wait_for_fixture_gate(root, newer_id, "waiting", newer)
+                        self.assertEqual(bridge.get(newer_id)["wake"]["state"], "queueing")
+                        release_open.touch()
+                    first = older.result(timeout=10)["wake"]
+                    self.assertEqual(first["state"], old_state)
+                    if point == "opening":
+                        self.assertLess(first["detail"]["queue_returned_at"], second["queued_at"])
+                        self.assertLess(second["queued_at"], first["detail"]["finished_at"])
+                    else:
+                        self.assertLess(second["queued_at"], first["detail"]["queue_returned_at"])
                     release_newer.touch()
                     wake = newer.result(timeout=10)["wake"]
                 finally:
                     release_older.touch()
                     release_newer.touch()
+                    release_open.touch()
 
                 self.assertEqual(wake["state"], new_state, wake)
+                if not (scan_queue or while_opening or (point == "postclaim" and outcome == "queue rejection")):
+                    self.assertLess(first["detail"]["finished_at"], wake["detail"]["owner_checked_at"])
                 if new_state == "initial_skipped":
                     self.assertEqual(wake["detail"]["reason"], codex_wake.EARLIER_CHECKED)
                     self.assertIs(wake["detail"]["queue_attempted"], False)
+                    self.assertIs(wake["detail"]["link_attempted"], False)
+                self.assertIsNone(bridge.get(newer_id)["read_at"])
+                retry = self.fixture_send(root, newer_id, C, gates="real-queue")
+                self.assertTrue(retry["reused_id"])
+                self.assertEqual(retry["wake"], wake)
                 effects = [[older_id, "queue"]]
                 if old_state == "queued":
                     effects.append([older_id, "open"])

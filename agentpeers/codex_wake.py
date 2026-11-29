@@ -608,6 +608,29 @@ def _queues_during_ownership_check(db, chat, since, queue_process_seen):
                 yield row
 
 
+def _earlier_queue_could_cover(row, reserved_at, before_exec, overlapping):
+    checked_at = row["checked_at"]
+    if checked_at is None:
+        # For an old client we only have evidence from the ownership scan.
+        return row["id"] in overlapping
+    if checked_at >= reserved_at or row["id"] in before_exec:
+        return True
+    if row["state"] == "queueing":
+        # The CLI may have exited while this sender was scanning ownership.
+        # Wait for its result even if there is no longer a queue process to see.
+        return bool(row["started"])
+    try:
+        detail = json.loads(row["detail"])
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(detail, dict) or detail.get("queue_attempted") is not True:
+        return False
+    # Compare against the queue command's return, even if the app link took
+    # longer. An uncertain command without a return uses its recorded outcome.
+    ended = detail.get("queue_returned_at", detail.get("finished_at"))
+    return isinstance(ended, (int, float)) and ended >= reserved_at
+
+
 def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), can_wait, overlapping):
     """Check the work already attached to a reservation in the caller's transaction."""
     if not enabled(db, chat):
@@ -621,7 +644,7 @@ def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), can_wait, ov
         return "the wake reservation expired"
     # A current sender can still skip an unchecked reservation. A legacy
     # sender does not check again, so its newer reservation can still queue.
-    competing = ("SELECT s.id,s.state,s.detail,l.sender_pid,l.started,l.error FROM wake_signals s "
+    competing = ("SELECT s.id,s.state,s.detail,l.sender_pid,l.started,l.error,q.checked_at FROM wake_signals s "
                  "LEFT JOIN wake_queue_checks q ON q.wake_id=s.id "
                  "LEFT JOIN wake_queue_launches l ON l.wake_id=s.id WHERE s.chat=? ")
     order = (chat, current["created"], current["rowid"])
@@ -636,15 +659,17 @@ def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), can_wait, ov
     only_retired = False
     for (requested_to,) in _uncollected_messages(db, wake):
         if route_key(requested_to) not in retired:
-            # An older queue can cover this work if it was checked or still
-            # waiting to exec after the mail became visible, or if it
-            # overlapped the ownership scan. A rejection lets this wake queue.
+            # A rejection lets this wake queue even if the earlier attempt
+            # could have covered it. A queue without tracking needs scan evidence.
             placeholders = ",".join("?" for _ in overlapping)
             earlier = db.execute(competing + "AND (s.created,s.rowid)<(?,?) "
-                                 f"AND (q.checked_at>=? OR s.id IN ({placeholders}) OR EXISTS "
-                                 "(SELECT 1 FROM wake_queue_overlaps WHERE wake_id=? AND earlier_wake_id=s.id))",
-                                 (*order, current["created"], *overlapping, wake)).fetchall()
-            reason, pending_earlier = _queue_conflict(db, earlier, EARLIER_CHECKED, now)
+                                 f"AND s.created>=? AND (q.checked_at IS NOT NULL OR s.id IN ({placeholders}))",
+                                 (*order, current["created"] - COALESCE_SECONDS, *overlapping)).fetchall()
+            before_exec = {row[0] for row in db.execute(
+                "SELECT earlier_wake_id FROM wake_queue_overlaps WHERE wake_id=?", (wake,))}
+            covering = (row for row in earlier
+                        if _earlier_queue_could_cover(row, current["created"], before_exec, overlapping))
+            reason, pending_earlier = _queue_conflict(db, covering, EARLIER_CHECKED, now)
             if reason:
                 return reason
             pending = pending_earlier or pending_newer
