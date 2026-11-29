@@ -222,7 +222,7 @@ def annotate(sessions):
 
 
 def record_inbox_selection(db, chat, message_ids):
-    """Record a prepared inbox selection in its write transaction."""
+    """Stage inbox wake evidence in the caller's write transaction."""
     now = time.time()
     # Keep the legacy watermark for old senders. They also write it, so even a
     # canonical key there cannot prove that the read included other spellings.

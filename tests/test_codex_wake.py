@@ -1,5 +1,6 @@
 """Opt-in wake for Codex chats with no live route (0.11). codex queue and open are always stubbed."""
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import hashlib
 import importlib
 import io
@@ -111,7 +112,7 @@ class Base(unittest.TestCase):
         registry.touch(mode=0o600)
         registry.write_text(json.dumps(settings))
 
-    def send_with_pending_initial_wake(self, fake, during_ownership):
+    def send_with_pending_initial_wake(self, fake, during_ownership, *, body="first exact send"):
         entered, resume = threading.Event(), threading.Event()
         message_id = str(uuid.uuid4())
 
@@ -124,7 +125,7 @@ class Base(unittest.TestCase):
 
         def send():
             with Bridge() as bridge:
-                return bridge.send(A, C, "first exact send", "test only", expects="ack", ident=message_id)
+                return bridge.send(A, C, body, "test only", expects="ack", ident=message_id)
 
         with patch.object(codex_wake, "ownership", side_effect=owner), \
              patch.object(codex_wake.subprocess, "run", side_effect=fake), \
@@ -2498,9 +2499,21 @@ class Concurrency(Base):
 
 
 class Inbox(Base):
-    def test_handoff_mcp_response_preparation_controls_pending_wake(self):
+    def assert_inbox_evidence(self, ident, actor, recorded):
+        with Bridge() as observer:
+            for table, value in (("inbox_collections", ident), ("inbox_reads", actor),
+                                 ("codex_inbox_reads", actor)):
+                self.assertEqual([row[0] for row in observer.db.execute(f"SELECT * FROM {table}")],
+                                 [value] if recorded else [], table)
+
+    def run_with_closed_stdout(self, command, **kwargs):
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as stdout:
+            return run_process(command, stdout=stdout, stderr=subprocess.PIPE, **kwargs)
+
+    def test_handoff_mcp_output_controls_pending_wake(self):
         child = """
-import builtins
 import json
 import os
 import signal
@@ -2515,7 +2528,7 @@ from agentpeers.core import Bridge
 native.claude_sessions = lambda: []
 native.codex_sessions = lambda **kwargs: [
     {"id": actor, "runtime": "codex", "name_address": name, "surface": "shared-server"}]
-get, dumps = Bridge.get, json.dumps
+get, dumps, write_line = Bridge.get, json.dumps, mcp.write_stdout_line
 read_lock = None
 
 def get_row(self, ident, **kwargs):
@@ -2537,12 +2550,14 @@ def encode(value, **kwargs):
         raise TypeError("fixture inbox response encoding failed")
     return dumps(value, **kwargs)
 
-def write(line, **kwargs):
-    if phase == "death before write" and json.loads(line)["id"] == 2:
+def write(line):
+    if phase == "death before write":
         os.kill(os.getpid(), signal.SIGKILL)
-    builtins.print(line, **kwargs)
+    write_line(line)
+    if phase == "death after flush":
+        os.kill(os.getpid(), signal.SIGKILL)
 
-Bridge.get, json.dumps, mcp.print = get_row, encode, write
+Bridge.get, json.dumps, mcp.write_stdout_line = get_row, encode, write
 try:
     mcp.serve(actor=actor)
 finally:
@@ -2551,61 +2566,66 @@ finally:
 """
         requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize"},
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                     "params": {"name": "inbox", "arguments": {"unread": True}}}]
+                     "params": {"name": "inbox", "arguments": {"unread": True}}},
+                    {"jsonrpc": "2.0", "id": 3, "method": "ping"}]
         cases = (("row error", "fixture inbox row query failed"),
                  ("encoding error", "fixture inbox response encoding failed"),
-                 ("commit locked", "database is locked"),
-                 ("death during render", None), ("death before write", None), ("success", None))
+                 ("broken pipe", None), ("commit locked", None), ("death during render", None),
+                 ("death before write", None), ("death after flush", None), ("success", None))
         for phase, error in cases:
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as root, \
                  patch.dict(os.environ, {"AGENTPEERS_HOME": root}), Bridge() as bridge, \
                  patch.object(self, "bridge", bridge):
                 codex_wake.turn_on(bridge.db, C)
                 fake = Fake()
-                prepared = phase in ("success", "death before write")
+                recorded = phase == "success"
 
                 def check_reader():
                     ident = bridge.db.execute("SELECT message_id FROM message_wakes").fetchone()[0]
-                    proc = run_process([sys.executable, "-I", "-B", "-c", child, str(ROOT), OTHER, NAME, phase],
-                                       input="".join(json.dumps(request) + "\n" for request in requests),
-                                       env={"AGENTPEERS_HOME": root}, cwd=root, text=True,
-                                       capture_output=True, timeout=10)
-                    self.assertTrue(proc.stdout, proc.stderr)
-                    initialized, *replies = map(json.loads, proc.stdout.splitlines())
-                    self.assertEqual(initialized["id"], 1)
-                    if phase.startswith("death"):
-                        self.assertEqual(proc.returncode, -signal.SIGKILL, proc.stderr)
-                        self.assertEqual(replies, [])
+                    command = [sys.executable, "-I", "-B", "-c", child, str(ROOT), OTHER, NAME, phase]
+                    options = {"env": {"AGENTPEERS_HOME": root}, "cwd": root, "text": True, "timeout": 10}
+                    if phase == "broken pipe":
+                        proc = self.run_with_closed_stdout(command, input=json.dumps(requests[1]) + "\n", **options)
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertIn("BrokenPipeError", proc.stderr)
                     else:
-                        self.assertEqual(proc.returncode, 0, proc.stderr)
-                        response, = replies
-                        self.assertEqual(response["id"], 2, response)
-                        result = response["result"]
-                        if error:
-                            self.assertTrue(result.get("isError"), result)
-                            self.assertEqual(result["content"][0]["text"], error)
-                        else:
-                            rows = json.loads(result["content"][0]["text"])
-                            self.assertEqual([row["id"] for row in rows], [ident])
-                    for table, value in (("inbox_collections", ident), ("inbox_reads", OTHER),
-                                         ("codex_inbox_reads", OTHER)):
-                        self.assertEqual([row[0] for row in bridge.db.execute(f"SELECT * FROM {table}")],
-                                         [value] if prepared else [])
+                        proc = run_process(command, input="".join(json.dumps(request) + "\n" for request in requests),
+                                           capture_output=True, **options)
+                        replies = [json.loads(line) for line in proc.stdout.splitlines()]
+                        died = phase.startswith("death")
+                        self.assertEqual(proc.returncode, -signal.SIGKILL if died else 0, proc.stderr)
+                        expected_ids = [1]
+                        if not died or phase == "death after flush":
+                            expected_ids.append(2)
+                        if not died:
+                            expected_ids.append(3)
+                        self.assertEqual([reply["id"] for reply in replies], expected_ids)
+                        if 2 in expected_ids:
+                            result = replies[1]["result"]
+                            if error:
+                                self.assertTrue(result.get("isError"), result)
+                                self.assertEqual(result["content"][0]["text"], error)
+                            else:
+                                rows = json.loads(result["content"][0]["text"])
+                                self.assertEqual([row["id"] for row in rows], [ident])
+                        if phase == "commit locked":
+                            self.assertIn("Could not record inbox output for wake: database is locked", proc.stderr)
+                    self.assert_inbox_evidence(ident, OTHER, recorded)
 
                 sent = self.send_with_pending_named_wake(fake, check_reader)
                 self.assertIsNone(sent["read_at"])
                 self.assertIsNone(sent["read_by"])
-                self.assertEqual(sent["wake"]["state"], "initial_skipped" if prepared else "queued")
-                self.assertEqual(fake.calls, [] if prepared else [self.queue_argv(), self.open_argv()])
-                self.assertEqual(codex_wake.INBOX_COLLECTED_BEFORE_QUEUE in sent["detail"], prepared)
+                self.assertEqual(sent["wake"]["state"], "initial_skipped" if recorded else "queued")
+                self.assertEqual(fake.calls, [] if recorded else [self.queue_argv(), self.open_argv()])
+                self.assertEqual(codex_wake.INBOX_COLLECTED_BEFORE_QUEUE in sent["detail"], recorded)
                 for field in ("delivery_note", "destination_note"):
-                    if prepared:
+                    if recorded:
                         self.assertIn(INBOX_SELECTION, sent[field])
                         self.assertIn("Client receipt is unconfirmed.", sent[field])
                     else:
                         self.assertNotIn(INBOX_SELECTION, sent[field])
 
-    def test_cli_inbox_records_selection_only_after_encoding(self):
+    def test_cli_inbox_serialization_error_rolls_back_selection(self):
         from agentpeers import cli
 
         ident = self.send(Fake(), "fixture inbox with Unicode ⛅")["id"]
@@ -2632,6 +2652,57 @@ finally:
         self.assertEqual((row["id"], row["body"]), (ident, "fixture inbox with Unicode ⛅"))
         self.assertIsNone(row["read_at"])
         self.assertEqual(self.bridge.db.execute("SELECT message_id FROM inbox_collections").fetchone()[0], ident)
+
+    def test_cli_stdout_controls_pending_wake(self):
+        for phase in ("ascii encoding", "broken pipe", "partial unbuffered write", "success"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as root, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": root}), Bridge() as bridge, \
+                 patch.object(self, "bridge", bridge):
+                codex_wake.turn_on(bridge.db, C)
+                fake = Fake()
+                recorded = phase == "success"
+                body = "fixture inbox with Unicode ⛅"
+                if phase == "partial unbuffered write":
+                    body += "\x01" * 20_000  # JSON escaping makes this response larger than a pipe buffer.
+
+                def check_reader(ident):
+                    encoding = "ascii" if phase == "ascii encoding" else "utf-8"
+                    command = [sys.executable, "-B", "-s", "-m", "agentpeers", "inbox", "--unread"]
+                    options = {"env": {"AGENTPEERS_HOME": root, "AGENTPEERS_SESSION": C,
+                                       "PYTHONIOENCODING": encoding}, "cwd": ROOT, "encoding": "utf-8", "timeout": 10}
+                    if phase == "broken pipe":
+                        proc = self.run_with_closed_stdout(command, **options)
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertIn(os.strerror(errno.EPIPE), proc.stderr)
+                    elif phase == "partial unbuffered write":
+                        reader, writer = os.pipe()
+                        with os.fdopen(reader, "rb") as read_pipe, os.fdopen(writer, "wb") as write_pipe:
+                            os.set_blocking(writer, False)
+                            command.insert(1, "-u")
+                            proc = run_process(command, stdout=write_pipe, stderr=subprocess.PIPE, **options)
+                            write_pipe.close()
+                            partial = read_pipe.read()
+                        self.assertTrue(partial.startswith(b"[\n"), proc.stderr)
+                        with self.assertRaises(json.JSONDecodeError):
+                            json.loads(partial)
+                        self.assertEqual(proc.returncode, 1)
+                        self.assertIn("inbox stdout would block", proc.stderr)
+                    else:
+                        proc = run_process(command, capture_output=True, **options)
+                        if recorded:
+                            self.assertEqual(proc.returncode, 0, proc.stderr)
+                            row, = json.loads(proc.stdout)
+                            self.assertEqual((row["id"], row["body"], row["read_at"]), (ident, body, None))
+                        else:
+                            self.assertEqual(proc.returncode, 1, proc.stderr)
+                            self.assertEqual(proc.stdout, "")
+                            self.assertIn("'ascii' codec can't encode", proc.stderr)
+                    self.assert_inbox_evidence(ident, C, recorded)
+
+                sent = self.send_with_pending_initial_wake(fake, check_reader, body=body)
+                self.assertIsNone(sent["read_at"])
+                self.assertEqual(sent["wake"]["state"], "initial_skipped" if recorded else "queued")
+                self.assertEqual(fake.calls, [] if recorded else [self.queue_argv(), self.open_argv()])
 
     def test_selection_and_watermarks_roll_back_together(self):
         from sqlite3 import IntegrityError

@@ -13,6 +13,7 @@ from .setup import doctor, start_probe, verify_probe
 from . import personal_client
 from . import research_client
 from . import codex_wake
+from .stdio import write_stdout_line
 
 OPTIONS = {"expects": {"type": "string", "enum": ["none", "ack", "reply"]},
            "summary": {"type": "string", "maxLength": 300},
@@ -134,7 +135,7 @@ def validate_arguments(name, args):
             raise InvalidArguments(str(exc), ["to"]) from exc
 
 
-def dispatch(name, args, actor=None, *, prepare_inbox=None):
+def dispatch(name, args, actor=None, *, write_inbox=None):
     validate_arguments(name, args)
     if name in ('register_research_handoff', 'pair_research_chat', 'read_research_question', 'answer_research_question', 'close_research_handoff'):
         if actor is not None and args.get('sender') not in (None, actor):
@@ -205,7 +206,7 @@ def dispatch(name, args, actor=None, *, prepare_inbox=None):
         if name == "acknowledge_many":
             return bridge.ack_many(args["ids"], sender)
         if name == "inbox":
-            return bridge.inbox(sender, unread=args.get("unread", False), prepare=prepare_inbox)
+            return bridge.inbox(sender, unread=args.get("unread", False), write_response=write_inbox)
 
 
 def serve(actor=None):
@@ -219,6 +220,7 @@ def serve(actor=None):
             print(json.dumps({"jsonrpc": "2.0", "id": None,
                               "error": {"code": -32600, "message": "Request exceeds 256000 characters"}}), flush=True)
             continue
+        writing_inbox = False
         try:
             request = json.loads(line)
             if "id" not in request:
@@ -258,19 +260,29 @@ def serve(actor=None):
                             raise ValueError("request identity differs from this server's bound session")
                         if actor is None:
                             observed = requested
+
                     def encode_tool_output(output):
                         return encode_result({"content": [{"type": "text", "text": json.dumps(output, ensure_ascii=False)}]})
 
+                    def write_inbox(rows):
+                        nonlocal writing_inbox
+                        encoded = encode_tool_output(rows)
+                        writing_inbox = True
+                        write_stdout_line(encoded)
+
                     name, arguments = params["name"], params.get("arguments", {})
                     if name == "inbox":
-                        response = dispatch(name, arguments, observed, prepare_inbox=encode_tool_output)
-                    else:
-                        response = encode_tool_output(dispatch(name, arguments, observed))
+                        dispatch(name, arguments, observed, write_inbox=write_inbox)
+                        continue
+                    response = encode_tool_output(dispatch(name, arguments, observed))
                 except InvalidArguments as exc:
                     failure = exc.result()
                     result = {"isError": True, "content": [{"type": "text", "text": json.dumps(failure)}],
                               "structuredContent": failure}
                 except Exception as exc:
+                    if writing_inbox:
+                        # The stream may contain a partial response. Stop using it.
+                        raise
                     result = {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
             else:
                 print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
@@ -278,5 +290,7 @@ def serve(actor=None):
                 continue
             print(encode_result(result) if response is None else response, flush=True)
         except (ValueError, KeyError, TypeError):
+            if writing_inbox:
+                raise
             print(json.dumps({"jsonrpc": "2.0", "id": None,
                               "error": {"code": -32700, "message": "Invalid request"}}), flush=True)

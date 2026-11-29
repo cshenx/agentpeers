@@ -9,6 +9,7 @@ from . import native
 from .config import connection, configure_connection
 from . import personal_client
 from . import codex_wake
+from .stdio import write_stdout_line
 
 
 def main():
@@ -192,10 +193,11 @@ def main():
             serve(args.actor)
             return
         elif args.command == "inbox":
+            def write_inbox(rows):
+                write_stdout_line(json.dumps(rows, ensure_ascii=False, indent=2))
+
             with Bridge() as bridge:
-                response = bridge.inbox(resolve_actor(args.actor), unread=args.unread,
-                                        prepare=lambda rows: json.dumps(rows, ensure_ascii=False, indent=2))
-            print(response)
+                bridge.inbox(resolve_actor(args.actor), unread=args.unread, write_response=write_inbox)
             return
         else:
             bridge = Bridge()
