@@ -467,6 +467,31 @@ class WakeOnSend(Base):
         self.assertNotEqual(fourth["wake"]["id"], first["wake"]["id"])
         self.assertFalse(fourth["wake"]["coalesced"])
 
+    def test_coalescing_uses_latest_read_across_legacy_codex_spellings(self):
+        fake = Fake()
+        identifier = uuid.UUID(IDENT)
+        with patch.object(codex_wake.time, "time", return_value=100):
+            first = self.send(fake, "one")
+        # Older clients store the literal actor in the shared inbox_reads table.
+        with self.bridge.db:
+            self.bridge.db.executemany("INSERT INTO inbox_reads VALUES (?,?)", [
+                (C, 90), ("codex:" + identifier.hex.upper(), 95),
+                (OTHER, 101), ("claude:" + IDENT, 102),
+            ])
+        with patch.object(codex_wake.time, "time", return_value=103):
+            shared = self.send(fake, "two")
+        self.assertTrue(shared["wake"]["coalesced"])
+        self.assertEqual(shared["wake"]["id"], first["wake"]["id"])
+
+        with self.bridge.db:
+            self.bridge.db.execute("INSERT INTO inbox_reads VALUES (?,?)", ("codex:" + identifier.urn, 104))
+        with patch.object(codex_wake.time, "time", return_value=105):
+            fresh = self.send(fake, "three")
+        self.assertIsNone(self.bridge.get(first["id"])["read_at"])
+        self.assertFalse(fresh["wake"]["coalesced"])
+        self.assertNotEqual(fresh["wake"]["id"], first["wake"]["id"])
+        self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()] * 2)
+
     def test_every_covered_message_read_ends_coalescing(self):
         fake = Fake()
         first = self.send(fake, "one")

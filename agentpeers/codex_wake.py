@@ -237,8 +237,10 @@ def outstanding(db, chat, now):
         detail = json.loads(row["detail"]) if row["detail"] else {}
         if wake_outcome(row["state"], detail) != "link_uncertain":
             return None
-    read = db.execute("SELECT read_at FROM inbox_reads WHERE chat=?", (chat,)).fetchone()
-    if read and read[0] >= row["created"]:
+    # Older clients still write inbox reads under the chat's literal UUID spelling.
+    read_at = db.execute("SELECT MAX(read_at) FROM inbox_reads WHERE codex_session_key(chat)=?",
+                         (chat,)).fetchone()[0]
+    if read_at is not None and read_at >= row["created"]:
         return None
     unread = db.execute("SELECT 1 FROM message_wakes w JOIN messages m ON m.id=w.message_id "
                         "WHERE w.wake_id=? AND m.read_at IS NULL LIMIT 1", (row["id"],)).fetchone()
