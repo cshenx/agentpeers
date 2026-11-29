@@ -125,11 +125,22 @@ class OptIn(Base):
         result = codex_wake.turn_on(self.bridge.db, IDENT, C)["chats"][0]
         self.assertEqual((result["chat"], result["on_by"]), (C, C))
 
+    def test_caller_can_opt_in_with_equivalent_codex_uuid_spellings(self):
+        compact = uuid.UUID(IDENT).hex
+        for spelling in (IDENT.upper(), compact, compact.upper()):
+            caller = "codex:" + spelling
+            with self.subTest(caller=caller):
+                result = codex_wake.turn_on(self.bridge.db, C, caller)["chats"][0]
+                self.assertEqual((result["chat"], result["on_by"], result["recorded"]), (C, caller, "on"))
+        self.assertEqual(len(codex_wake.status(self.bridge.db)["chats"]), 1)
+
     def test_a_sender_can_never_turn_it_on(self):
-        for sender in (A, OTHER):
-            with self.assertRaisesRegex(ValueError, "A sender can never turn it on"):
+        other_compact = OTHER.removeprefix("codex:").replace("-", "").upper()
+        for sender in (A, OTHER, "codex:" + other_compact,
+                       "claude:" + IDENT, "claude:" + IDENT.replace("-", "").upper(), "codex:invalid"):
+            with self.subTest(sender=sender), self.assertRaisesRegex(ValueError, "A sender can never turn it on"):
                 codex_wake.turn_on(self.bridge.db, C, sender)
-        self.assertEqual(codex_wake.status(self.bridge.db, C)["chats"][0]["wake"], "off")
+        self.assertEqual(codex_wake.status(self.bridge.db)["chats"], [])
         for bad in ("claude:" + IDENT, "reviewer", IDENT[:8], "codex:" + IDENT[:8]):
             with self.assertRaises(ValueError):
                 codex_wake.turn_on(self.bridge.db, bad, None)
@@ -152,7 +163,7 @@ class OptIn(Base):
             with self.assertRaisesRegex(ValueError, "wake not turned on"):
                 codex_wake.caller()
 
-    def test_cli_refuses_a_claude_session_and_records_the_chat_itself(self):
+    def test_cli_ignores_sender_override_and_records_the_chat_itself(self):
         from agentpeers import cli
         def run(*argv, by=None):
             out, err = io.StringIO(), io.StringIO()
@@ -164,12 +175,17 @@ class OptIn(Base):
                 except SystemExit as exc:
                     code = exc.code
             return code, out.getvalue(), err.getvalue()
-        code, _, err = run("wake", "on", C, by=A)
-        self.assertEqual(code, 1)
-        self.assertIn("A sender can never turn it on", err)
-        code, out, _ = run("wake", "on", C, by=C)
+        for sender in ("claude:" + IDENT, OTHER):
+            with self.subTest(sender=sender):
+                code, _, err = run("--from", C, "wake", "on", C, by=sender)
+                self.assertEqual(code, 1)
+                self.assertIn("A sender can never turn it on", err)
+        self.assertEqual(codex_wake.status(self.bridge.db)["chats"], [])
+        caller = "codex:" + uuid.UUID(IDENT).hex.upper()
+        code, out, _ = run("wake", "on", C, by=caller)
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)["chats"][0]["on_by"], C)
+        row = json.loads(out)["chats"][0]
+        self.assertEqual((row["chat"], row["on_by"], row["recorded"]), (C, caller, "on"))
         self.assertEqual(run("wake", "on", "--all")[0], 1)
         self.assertEqual(run("wake", "off")[0], 1)
         code, out, _ = run("wake", "off", "--all", by=A)

@@ -21,6 +21,7 @@ import time
 import uuid
 
 from . import native
+from .addressing import codex_session_key
 from .config import setting, connection, connection_env
 from .retirement import retired_routes, route_key
 
@@ -132,7 +133,7 @@ def caller():
 def turn_on(db, chat, by=None):
     """Only the person in a terminal, or the chat itself, may turn wake on. A sender never can."""
     chat = chat_id(chat)
-    if by is not None and by != chat:
+    if by is not None and codex_session_key(by) != chat:
         raise ValueError("only the person in a terminal, or the chat itself, can turn wake on for " + chat +
                          "; this command runs in " + by + ". A sender can never turn it on. Nothing changed.")
     who = by or "terminal user (no agent session detected)"
