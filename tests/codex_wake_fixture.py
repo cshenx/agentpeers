@@ -83,6 +83,11 @@ def main(source, package, actor, message_id, named, outcome, gates):
 
     def command(argv, **kwargs):
         ident = chat.split(":", 1)[1]
+        if "visibility-scan" in gates and argv[0] == "/bin/ps" and argv[-1] == "pid=,ppid=,state=,command=":
+            hold(root, message_id, "visibility-scan", "release-visibility-scan")
+            result = run_command(argv, **kwargs)
+            (root / f"{message_id}.visibility-scan-output").write_text(result.stdout)
+            return result
         if argv[0] == sys.executable and len(argv) > 3 and Path(argv[3]).name == "_wake_queue.py":
             for point in ("preclaim", "postclaim"):
                 if point in gates:

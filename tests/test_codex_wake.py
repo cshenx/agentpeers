@@ -1022,6 +1022,67 @@ class WakeOnSend(Base):
 
 
 class LaunchOverlap(Base):
+    def test_acknowledgment_during_visibility_scan_leaves_follower_eligible(self):
+        for ack_at, expected in (("visibility-scan", "queued"), ("delivery", "initial_skipped")):
+            with self.subTest(ack_at=ack_at), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 ThreadPoolExecutor(max_workers=2) as workers:
+                root = Path(directory)
+                older_id, newer_id = str(uuid.uuid4()), str(uuid.uuid4())
+                release_queue = root / f"{older_id}.release-queue-child"
+                release_scan = root / f"{newer_id}.release-visibility-scan"
+                release_delivery = root / f"{newer_id}.releasedelivery"
+                codex_wake.turn_on(bridge.db, C)
+                older = workers.submit(self.fixture_send, root, older_id, C, outcome="link failure",
+                                       gates="real-queue,queue-child")
+                try:
+                    self.wait_for_fixture_gate(root, older_id, "queue-child", older)
+                    inbox = self.fixture_mcp(root, C, "inbox", unread=True)
+                    self.assertEqual([row["id"] for row in inbox], [older_id])
+                    self.assertIsNone(bridge.get(older_id)["read_at"])
+
+                    newer = workers.submit(self.fixture_send, root, newer_id, C,
+                                           gates="real-queue,visibility-scan,delivery")
+                    self.wait_for_fixture_gate(root, newer_id, "visibility-scan", newer)
+                    saved = bridge.get(newer_id)
+                    self.assertEqual(saved["recipient"], C)
+                    self.assertIsNone(saved["wake"])
+                    if ack_at == "delivery":
+                        release_scan.touch()
+                        self.wait_for_fixture_gate(root, newer_id, "delivery", newer)
+                    ack = self.fixture_mcp(root, C, "acknowledge", id=older_id)
+                    self.assertEqual(ack["receipt"], "read")
+                    release_scan.touch()
+                    self.wait_for_fixture_gate(root, newer_id, "delivery", newer)
+                    scan = (root / f"{newer_id}.visibility-scan-output").read_text()
+                    self.assertIn(f" queue --thread {IDENT} --message {PINNED}", scan)
+
+                    release_queue.touch()
+                    first = older.result(timeout=10)["wake"]
+                    self.assertEqual(first["state"], "link_failed")
+                    release_delivery.touch()
+                    result = newer.result(timeout=10)
+                finally:
+                    for gate in (release_queue, release_scan, release_delivery):
+                        gate.touch()
+
+                wake = result["wake"]
+                self.assertEqual(wake["state"], expected, wake)
+                self.assertLess(first["detail"]["finished_at"], wake["queued_at"])
+                self.assertIsNone(result["read_at"])
+                effects = [[older_id, "queue"], [older_id, "open"]]
+                if expected == "queued":
+                    effects.extend([[newer_id, "queue"], [newer_id, "open"]])
+                else:
+                    self.assertEqual(wake["detail"]["reason"], codex_wake.EARLIER_CHECKED)
+                retry = self.fixture_send(root, newer_id, C, gates="real-queue")
+                self.assertTrue(retry["reused_id"])
+                self.assertEqual(retry["wake"], wake)
+                self.assertEqual([json.loads(line) for line in (root / "queue-effects.jsonl").read_text().splitlines()],
+                                 effects)
+                inbox = self.fixture_mcp(root, C, "inbox", unread=True)
+                self.assertEqual([row["id"] for row in inbox], [newer_id])
+
     def test_late_assignment_gets_a_wake_after_collection_exit_or_open_transaction(self):
         cases = (("collected", "queue-child,opening", "delivery"),
                  ("reaped", "before-enqueue,queue-child,queue-return,opening", "delivery"),

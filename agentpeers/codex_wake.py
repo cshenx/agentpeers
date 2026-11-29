@@ -227,13 +227,13 @@ def enabled(db, chat):
 def mailbox_visibility(db, chat, expects, reply_to, root):
     """Observe earlier queue processes after the mailbox assignment has committed."""
     visible_at = time.time()
+    acknowledged_mail = ("SELECT 1 FROM message_wakes w JOIN messages m ON m.id=w.message_id "
+                         "WHERE w.wake_id=q.wake_id AND m.read_at>=q.checked_at")
     try:
         if (expects == "none" and not reply_to) or not enabled(db, chat):
             return visible_at, []
         launches = db.execute(
-            "SELECT s.id,s.rowid,p.pid,l.sender_pid,EXISTS ("
-            "SELECT 1 FROM message_wakes w JOIN messages m ON m.id=w.message_id "
-            "WHERE w.wake_id=s.id AND m.read_at>=q.checked_at) AS acknowledged "
+            f"SELECT s.id,s.rowid,p.pid,l.sender_pid,EXISTS ({acknowledged_mail}) "
             "FROM wake_signals s JOIN wake_queue_processes p ON p.wake_id=s.id "
             "JOIN wake_queue_launches l ON l.wake_id=s.id JOIN wake_queue_checks q ON q.wake_id=s.id "
             "WHERE s.chat=? AND s.state='queueing' AND s.created>=? AND l.error IS NULL",
@@ -243,14 +243,14 @@ def mailbox_visibility(db, chat, expects, reply_to, root):
         return visible_at, []
 
     running, unverified = [], {}
-    for wake, rowid, pid, sender, acknowledged in launches:
+    for wake, rowid, pid, sender, already_acknowledged in launches:
         with pre_exec_lock(root / "messages.sqlite3", rowid) as acquired:
             if acquired is False:
                 running.append(wake)
                 continue
         # An acknowledgment of this wake's mail is evidence the recipient
         # may already have acted on the signal, even if the CLI is still alive.
-        if not acknowledged:
+        if not already_acknowledged:
             unverified[pid] = (wake, sender)
     if not unverified:
         return visible_at, running
@@ -261,6 +261,7 @@ def mailbox_visibility(db, chat, expects, reply_to, root):
     except (OSError, subprocess.SubprocessError):
         return visible_at, running
     queue_args = " queue --thread " + chat.split(":", 1)[1] + " --message " + WAKE_TEXT
+    live = []
     for line in result.stdout.splitlines():
         parts = line.split(None, 3)
         if len(parts) != 4 or not parts[0].isdigit() or not parts[1].isdigit():
@@ -268,7 +269,18 @@ def mailbox_visibility(db, chat, expects, reply_to, root):
         pid, parent, state, command = parts
         launch = unverified.get(int(pid))
         if launch is not None and int(parent) == launch[1] and not state.startswith("Z") and command.endswith(queue_args):
-            running.append(launch[0])
+            live.append(launch[0])
+    if live:
+        # An acknowledgment can commit during the process check. Read it again
+        # using the saved queue check, which remains after launch cleanup.
+        placeholders = ",".join("?" for _ in live)
+        try:
+            rows = db.execute("SELECT q.wake_id FROM wake_queue_checks q "
+                              f"WHERE q.wake_id IN ({placeholders}) AND NOT EXISTS ({acknowledged_mail})",
+                              live).fetchall()
+            running.extend(row[0] for row in rows)
+        except sqlite3.Error:
+            pass  # Keep the independently observed pre-exec locks.
     return visible_at, running
 
 
