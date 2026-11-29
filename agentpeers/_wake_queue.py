@@ -10,10 +10,11 @@ import sys
 
 WAKE_DISABLED = "wake was turned off before queueing"
 RECHECK_ELIGIBILITY = 75
+LOCK_UNAVAILABLE = "Could not lock the Codex queue launcher"
 
 
 @contextmanager
-def pre_exec_lock(path, rowid, *, create=False):
+def pre_exec_lock(path, rowid, *, create=False, wait=False):
     """Yield True for an acquired lock, False for contention, or None if unavailable."""
     flags = os.O_WRONLY | os.O_NOFOLLOW
     if create:
@@ -27,7 +28,8 @@ def pre_exec_lock(path, rowid, *, create=False):
         # Each reservation uses one byte beyond EOF. The non-inheritable fd
         # releases the child's lock on exec, even if the CLI has yet to return.
         try:
-            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, rowid)
+            operation = fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.lockf(fd, operation, 1, rowid)
         except OSError as exc:
             yield False if exc.errno in (errno.EACCES, errno.EAGAIN) else None
         else:
@@ -67,7 +69,10 @@ def claim(path, wake, locks):
         if changed:
             return RECHECK_ELIGIBILITY
 
-        locks.enter_context(pre_exec_lock(path, rowid, create=True))
+        # Wake off relies on every committed claim holding this lock until exec or exit.
+        if not locks.enter_context(pre_exec_lock(path, rowid, create=True)):
+            db.execute("UPDATE wake_queue_launches SET error=? WHERE wake_id=?", (LOCK_UNAVAILABLE, wake))
+            return 1
         db.execute("UPDATE wake_queue_launches SET started=1 WHERE wake_id=?", (wake,))
     return 0
 

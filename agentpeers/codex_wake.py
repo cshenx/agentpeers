@@ -181,16 +181,29 @@ def turn_on(db, chat, by=None):
 
 
 def turn_off(db, chat=None, by=None, everything=False):
+    chat = None if everything else chat_id(chat)
     who = by or "terminal user (no agent session detected)"
     now = time.time()
     with db:
         if everything:
             db.execute("UPDATE wake_optins SET enabled=0,off_by=?,off_at=? WHERE enabled=1", (who, now))
         else:
-            chat = chat_id(chat)
             db.execute("INSERT INTO wake_optins(chat,enabled,off_by,off_at) VALUES (?,0,?,?) ON CONFLICT(chat) "
                        "DO UPDATE SET enabled=0,off_by=excluded.off_by,off_at=excluded.off_at", (chat, who, now))
-    return status(db, None if everything else chat)
+        # The update holds the same write lock as claim(). No launcher can commit
+        # another claim for these chats before the new setting becomes visible.
+        claimed = db.execute("SELECT s.rowid FROM wake_queue_launches l JOIN wake_signals s ON s.id=l.wake_id "
+                             "WHERE l.started=1 AND l.error IS NULL" + (" AND s.chat=?" if chat else ""),
+                             (chat,) if chat else ()).fetchall()
+    if claimed:
+        path = db.execute("SELECT file FROM pragma_database_list WHERE name='main'").fetchone()[0]
+        # Let claims that won the race reach exec or exit before reporting off.
+        # Drop the SQLite write lock first, so launch errors and other chats can proceed.
+        for (rowid,) in claimed:
+            with pre_exec_lock(path, rowid, wait=True) as acquired:
+                if not acquired:
+                    raise OSError("Wake is off in the message store, but a claimed Codex launch could not be synchronized")
+    return status(db, chat)
 
 
 def recorded_on(db, chat):

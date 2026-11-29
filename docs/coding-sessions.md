@@ -68,6 +68,8 @@ agentpeers wake status
 
 Only you, in your own terminal, or the chat itself can turn wake on. A sender never can: the command refuses when it runs inside a Claude Code session or a different Codex chat, and it records who turned wake on and when. To have an agent do it, ask the Codex chat itself; a Claude Code session is refused. Anyone can turn it off. Setting `AGENTPEERS_WAKE=off` in a client's environment overrides everything, including desktop wake; it applies to the AgentPeers processes started with it. `list_sessions` and `agentpeers list` show `wake: on` or `off` for each Codex chat, and setup reports which chats have it on.
 
+`wake off` saves the setting and waits for any claimed launch for the selected chats to enter `codex queue` or exit. A queue already started can still enqueue and open the app link after `wake off` returns. An already-running 0.11.4 sender can also start a queue after `wake off` returns because it does not participate in launch tracking.
+
 When wake is on for a chat and a reply or a new message expecting an acknowledgment or reply finds no live route (no loaded shared-server terminal, no desktop channel), AgentPeers:
 
 1. saves the message unread in the mailbox, exactly as without wake;

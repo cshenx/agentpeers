@@ -181,8 +181,8 @@ class Base(unittest.TestCase):
                 resume.set()
             return named.result(timeout=10)
 
-    def fixture_send(self, root, ident, to, *, legacy=False, named="", outcome="queued", gates=""):
-        return self.fixture_mcp(root, A, "send_message", fixture_id=ident, legacy=legacy, named=named,
+    def fixture_send(self, root, ident, to, *, legacy=False, chat=C, named="", outcome="queued", gates=""):
+        return self.fixture_mcp(root, A, "send_message", fixture_id=ident, legacy=legacy, chat=chat, named=named,
                                 outcome=outcome, gates=gates, to=to, id=ident, message="fixture message",
                                 scope="test only", expects="ack")
 
@@ -370,6 +370,84 @@ class OptIn(Base):
                 self.assertIs(saved["wake"]["detail"]["queue_attempted"], False)
                 self.assertIs(saved["wake"]["detail"]["link_attempted"], False)
                 self.assertEqual(saved["wake"], bridge.get(ident)["wake"])
+
+    def test_cli_opt_out_waits_for_claimed_launchers_to_exec(self):
+        for target in (C, "--all"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 ThreadPoolExecutor(max_workers=2) as workers:
+                root = bridge.root
+                effects = root / "queue-effects.jsonl"
+                pending = {}
+                for chat in (C, OTHER):
+                    ident = str(uuid.uuid4())
+                    codex_wake.turn_on(bridge.db, chat)
+                    sender = workers.submit(self.fixture_send, root, ident, chat, chat=chat,
+                                            gates="real-queue,postclaim,queue-child")
+                    pending[chat] = ident, sender
+                    self.wait_for_fixture_gate(root, ident, "postclaim", sender)
+                    wake = bridge.get(ident)["wake"]
+                    self.assertEqual(wake["state"], "queueing")
+                    self.assertEqual(bridge.db.execute("SELECT started FROM wake_queue_launches WHERE wake_id=?",
+                                                       (wake["id"],)).fetchone()[0], 1)
+                self.assertFalse(effects.exists())
+
+                argv = [sys.executable, "-B", "-m", "agentpeers", "wake", "off", target]
+                env = {"AGENTPEERS_HOME": str(root), "CLAUDE_CONFIG_DIR": str(root / "claude")}
+                with subprocess.Popen(argv, env=env, cwd=ROOT, text=True, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) as off:
+                    try:
+                        deadline = time.monotonic() + 5
+                        while codex_wake.recorded_on(bridge.db, C) and off.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.005)
+                        self.assertFalse(codex_wake.recorded_on(bridge.db, C))
+                        self.assertEqual(codex_wake.recorded_on(bridge.db, OTHER), target == C)
+                        self.assertFalse(select.select([off.stdout], [], [], 0.2)[0])
+                        self.assertFalse(effects.exists())
+
+                        ident, sender = pending[C]
+                        (root / f"{ident}.release-postclaim").touch()
+                        self.wait_for_fixture_gate(root, ident, "queue-child", sender)
+                        other_id, other_sender = pending[OTHER]
+                        if target == "--all":
+                            self.assertFalse(select.select([off.stdout], [], [], 0.2)[0])
+                            (root / f"{other_id}.release-postclaim").touch()
+                            self.wait_for_fixture_gate(root, other_id, "queue-child", other_sender)
+
+                        out, err = off.communicate(timeout=5)
+                        self.assertEqual(off.returncode, 0, err)
+                        disabled = (C, OTHER) if target == "--all" else (C,)
+                        self.assertEqual({row["chat"]: row["wake"] for row in json.loads(out)["chats"]},
+                                         dict.fromkeys(disabled, "off"))
+                        self.assertEqual([json.loads(line) for line in effects.read_text().splitlines()],
+                                         [[pending[chat][0], "queue"] for chat in disabled])
+                        for chat in disabled:
+                            fresh = self.fixture_send(root, str(uuid.uuid4()), chat, chat=chat, gates="real-queue")
+                            self.assertIsNone(fresh["wake"])
+                            self.assertIsNone(fresh["read_at"])
+                    finally:
+                        for ident, _ in pending.values():
+                            (root / f"{ident}.release-postclaim").touch()
+                            (root / f"{ident}.release-queue-child").touch()
+
+                saved_messages = {ident: sender.result(timeout=5) for ident, sender in pending.values()}
+                calls = [json.loads(line) for line in effects.read_text().splitlines()]
+                for ident, saved in saved_messages.items():
+                    self.assertIsNone(saved["read_at"])
+                    self.assertEqual(saved["wake"]["state"], "queued")
+                    self.assertEqual(saved["wake"], bridge.get(ident)["wake"])
+                    self.assertEqual([action for message, action in calls if message == ident], ["queue", "open"])
+
+    def test_launcher_refuses_to_queue_without_its_pre_exec_lock(self):
+        root = self.bridge.root
+        codex_wake.turn_on(self.bridge.db, C)
+        (root / "wake-launch.lock").mkdir()
+        saved = self.fixture_send(root, str(uuid.uuid4()), C, gates="real-queue")
+        self.assertFalse((root / "queue-effects.jsonl").exists())
+        self.assertIsNone(saved["read_at"])
+        self.assertEqual(saved["wake"]["state"], "failed")
+        self.assertEqual(saved["wake"]["detail"]["reason"], "Could not lock the Codex queue launcher")
+        self.assertIs(saved["wake"]["detail"]["queue_attempted"], False)
 
     def test_environment_off_overrides_everything(self):
         codex_wake.turn_on(self.bridge.db, C, None)
