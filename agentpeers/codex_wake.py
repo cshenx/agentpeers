@@ -521,13 +521,11 @@ def run_wake(chat, *, requested_to, root, before_queue=None, check_initial_eligi
     check_eligibility = before_queue if before_queue is not None else check_initial_eligibility
     if check_eligibility is not None:
         try:
-            reason = check_eligibility(retired)
+            skipped = check_eligibility(retired, detail)
         except sqlite3.Error as exc:
             return "failed", {**detail, "reason": "Could not verify wake eligibility: " + str(exc)}
-        if reason is not None:
-            # Older clients need a known terminal state to format the receipt.
-            skipped = "followup_skipped" if before_queue is not None else "initial_skipped"
-            return "failed", {**detail, skipped: True, "reason": reason}
+        if skipped is not None:
+            return "failed", skipped
     detail.update(queue_attempted=True, codex=binary)
     try:
         result = subprocess.run([binary, "queue", "--thread", ident, "--message", WAKE_TEXT],
@@ -618,14 +616,30 @@ def resolve_exact_followers(db, chat, refused_wake, refusal, now):
 
 def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
     collected = []
+    skipped = None
 
-    def check_eligibility(retired):
-        # Release the mailbox snapshot before calling the external queue.
+    def record_outcome(state, detail, now):
+        db.execute("UPDATE wake_signals SET state=?,detail=? WHERE id=?",
+                   (state, json.dumps({**detail, "finished_at": now}), wake))
+        _record_collected_messages(db, collected)
+
+    def check_eligibility(retired, detail):
+        nonlocal collected, skipped
+        # Commit any skip before another sender can coalesce into it. In
+        # particular, 0.11.4 cannot see a named handoff's collection evidence.
         with db:
-            db.execute("BEGIN")
-            reason = _pending_wake_ineligibility(db, chat, wake, time.time(), retired=retired)
-            collected.extend(_collected_message_ids(db, wake))
-            return reason
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            reason = _pending_wake_ineligibility(db, chat, wake, now, retired=retired)
+            collected = _collected_message_ids(db, wake)
+            if reason is None:
+                return None  # Release the transaction before invoking the queue.
+            flag = "followup_skipped" if is_followup else "initial_skipped"
+            outcome = {**detail, flag: True, "reason": reason}
+            # Keep the terminal state readable by older clients.
+            record_outcome("failed", outcome, now)
+        skipped = outcome
+        return skipped
 
     try:
         state, detail = run_wake(chat, requested_to=requested_to, root=root,
@@ -633,6 +647,8 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
                                  check_initial_eligibility=None if is_followup else check_eligibility)
     except Exception as exc:  # Never let a wake failure change the stored message.
         state, detail = "uncertain", {"reason": "wake outcome unknown: " + str(exc)}
+    if skipped is not None:
+        return None
     recover_exact = (state == "refused_retired" and detail.get("retired_name_only")
                      and detail["queue_attempted"] is False)
     with db:
@@ -643,9 +659,7 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
             collected = _collected_message_ids(db, wake)
         now = time.time()
         followup = resolve_exact_followers(db, chat, wake, detail, now) if recover_exact else None
-        db.execute("UPDATE wake_signals SET state=?,detail=? WHERE id=?",
-                   (state, json.dumps({**detail, "finished_at": now}), wake))
-        _record_collected_messages(db, collected)
+        record_outcome(state, detail, now)
     return followup
 
 

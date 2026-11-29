@@ -811,11 +811,69 @@ mcp.serve(actor=sys.argv[2])
         return json.loads(result["content"][0]["text"])
 
     def wait_for_fixture_owner(self, root, ident, gate, pending):
-        reached = root / f"{ident}.owner{gate}"
+        self.wait_for_fixture_gate(root, ident, f"owner{gate}", pending)
+
+    def wait_for_fixture_gate(self, root, ident, gate, pending):
+        reached = root / f"{ident}.{gate}"
         deadline = time.monotonic() + 5
         while not reached.exists() and not pending.done() and time.monotonic() < deadline:
             time.sleep(0.005)
-        self.assertTrue(reached.exists(), pending.result() if pending.done() else f"ownership gate {gate} timed out")
+        self.assertTrue(reached.exists(), pending.result() if pending.done() else f"{gate} gate timed out")
+
+    def test_legacy_exact_sender_on_either_side_of_named_wake_skip(self):
+        replacement = [{"id": OTHER, "runtime": "codex", "name_address": NAME, "surface": "shared-server"}]
+        for late in (False, True):
+            with self.subTest(after_skip_decision=late), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 patch.object(self, "bridge", bridge), ThreadPoolExecutor(max_workers=1) as worker:
+                root = Path(directory)
+                lead_id, exact_id, shared_id = (str(uuid.uuid4()) for _ in range(3))
+                release_owner = root / f"{lead_id}.release1"
+                release_finalizing = root / f"{lead_id}.release-finalizing1"
+                codex_wake.turn_on(bridge.db, C)
+                lead = worker.submit(self.fixture_send, root, lead_id, NAME, named=NAME, gates="1,finalizing1")
+                try:
+                    self.wait_for_fixture_owner(root, lead_id, 1, lead)
+                    original_wake = bridge.get(lead_id)["wake"]["id"]
+                    with patch.object(native, "codex_sessions", return_value=replacement):
+                        self.assertEqual([row["id"] for row in bridge.inbox(OTHER, unread=True)], [lead_id])
+                    if late:
+                        release_owner.touch()
+                        self.wait_for_fixture_gate(root, lead_id, "finalizing1", lead)
+                    exact = self.fixture_send(root, exact_id, C, legacy=True)
+                    shared = self.fixture_send(root, shared_id, C, legacy=True)
+                finally:
+                    release_owner.touch()
+                    release_finalizing.touch()
+
+                sent = lead.result(timeout=10)
+                expected_state = "initial_skipped" if late else "queued"
+                self.assertEqual((sent["wake"]["id"], sent["wake"]["state"]), (original_wake, expected_state))
+                self.assertIn(INBOX_SELECTION, sent["delivery_note"])
+                self.assertIsNone(sent["read_at"])
+                saved = bridge.get(exact_id)
+                self.assertEqual(saved["wake"]["state"], "queued")
+                self.assertEqual(saved["wake"]["id"] != original_wake, late)
+                self.assertEqual(exact["wake"]["state"], "queued" if late else "queueing")
+                self.assertEqual(exact["wake"]["coalesced"], not late)
+                self.assertEqual((shared["wake"]["id"], shared["wake"]["coalesced"]), (saved["wake"]["id"], True))
+                self.assertEqual(bridge.get(shared_id)["wake"]["state"], "queued")
+                self.assertIsNone(saved["read_at"])
+                for legacy in (False, True):
+                    retry = self.fixture_send(root, exact_id, C, legacy=legacy)
+                    self.assertTrue(retry["reused_id"])
+                    self.assertFalse(retry["submission_attempted"])
+                    for field in ("id", "state", "coalesced", "detail"):
+                        self.assertEqual(retry["wake"][field], saved["wake"][field])
+                with patch.object(native, "codex_sessions", return_value=replacement):
+                    self.assertEqual([row["id"] for row in bridge.inbox(OTHER, unread=True)], [lead_id])
+                    with self.assertRaisesRegex(ValueError, "only the addressed session"):
+                        bridge.ack(exact_id, OTHER)
+                self.assertEqual({row["id"] for row in self.legacy_mcp(C, "inbox", unread=True)},
+                                 {lead_id, exact_id, shared_id})
+                effects = [json.loads(line) for line in (root / "queue-effects.jsonl").read_text().splitlines()]
+                queued_by = exact_id if late else lead_id
+                self.assertEqual(effects, [[queued_by, "queue"], [queued_by, "open"]])
 
     def test_newer_legacy_reservation_only_supersedes_if_it_could_queue(self):
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
@@ -1430,6 +1488,7 @@ mcp.serve(actor=sys.argv[2])
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
         cases = (
             ("retired name only", "skipped", []),
+            ("exact ID after skip decision", "skipped", []),
             ("active name only", "queued", ["queue", "open"]),
             ("retired name and active exact ID", "queued", ["queue", "open"]),
             ("unverified registry", "refused_retirement_unverified", []),
@@ -1441,12 +1500,15 @@ mcp.serve(actor=sys.argv[2])
                  patch.object(self, "bridge", bridge), ThreadPoolExecutor(max_workers=1) as worker:
                 root = Path(directory)
                 lead_id, follower_id = str(uuid.uuid4()), str(uuid.uuid4())
+                late_id = str(uuid.uuid4()) if case == "exact ID after skip decision" else None
                 release_lead = root / f"{lead_id}.release1"
                 release_followup = root / f"{lead_id}.release2"
+                release_finalizing = root / f"{lead_id}.release-finalizing2"
                 retired = [{"retired": NAME, "replacement": None}]
                 fake = Fake()
                 codex_wake.turn_on(bridge.db, C)
-                lead = worker.submit(self.fixture_send, root, lead_id, NAME, named=NAME, gates="1,2",
+                lead = worker.submit(self.fixture_send, root, lead_id, NAME, named=NAME,
+                                     gates="1,2,finalizing2" if late_id else "1,2",
                                      outcome="queue timeout" if state == "uncertain" else "queued")
                 try:
                     self.wait_for_fixture_owner(root, lead_id, 1, lead)
@@ -1472,11 +1534,15 @@ mcp.serve(actor=sys.argv[2])
                     self.set_retirement_registry({} if case == "unverified registry" else retired)
                     self.assertFalse((root / "queue-effects.jsonl").exists())
                     release_followup.touch()
-                    self.assertEqual(lead.result(timeout=10)["wake"]["state"], "refused_retired")
+                    if late_id:
+                        self.wait_for_fixture_gate(root, lead_id, "finalizing2", lead)
+                        late = self.fixture_send(root, late_id, C, legacy=True)
                 finally:
                     release_lead.touch()
                     release_followup.touch()
+                    release_finalizing.touch()
 
+                self.assertEqual(lead.result(timeout=10)["wake"]["state"], "refused_retired")
                 stored = bridge.get(follower_id)
                 self.assertEqual((stored["requested_to"], stored["recipient"], stored["read_at"]), (follower_name, C, None))
                 self.assertEqual((stored["wake"]["id"], stored["wake"]["state"]), (followup["id"], state))
@@ -1494,7 +1560,13 @@ mcp.serve(actor=sys.argv[2])
                 self.assertEqual(bridge.ack(follower_id, C)["receipt"], "read")
                 self.assertEqual(fake.calls, [])
                 effects = root / "queue-effects.jsonl"
-                if operations:
+                if late_id:
+                    self.assertEqual(late["wake"]["state"], "queued")
+                    self.assertNotEqual(late["wake"]["id"], followup["id"])
+                    self.assertEqual(bridge.get(late_id)["wake"]["id"], late["wake"]["id"])
+                    self.assertEqual([json.loads(line) for line in effects.read_text().splitlines()],
+                                     [[late_id, "queue"], [late_id, "open"]])
+                elif operations:
                     self.assertEqual([json.loads(line) for line in effects.read_text().splitlines()],
                                      [[lead_id, operation] for operation in operations])
                 else:

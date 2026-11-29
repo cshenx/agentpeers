@@ -1,4 +1,4 @@
-"""Run one fixture send through a real MCP server with gated ownership and no live routes."""
+"""Run one fixture send through a real MCP server with gated wakes and no live routes."""
 import importlib
 import json
 from pathlib import Path
@@ -16,19 +16,22 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
     gates = gates.split(",")
     owners = 0
 
+    def hold(point, release):
+        (root / f"{message_id}.{point}").touch()
+        release = root / f"{message_id}.{release}"
+        deadline = time.monotonic() + 10
+        while not release.exists():
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"fixture did not release {point} gate")
+            time.sleep(0.005)
+
     def ownership(ident):
         nonlocal owners
         assert ident == chat.split(":", 1)[1], ident
         owners += 1
         gate = str(owners)
         if gate in gates:
-            (root / f"{message_id}.owner{gate}").touch()
-            release = root / f"{message_id}.release{gate}"
-            deadline = time.monotonic() + 10
-            while not release.exists():
-                if time.monotonic() >= deadline:
-                    raise AssertionError(f"fixture did not release ownership gate {gate}")
-                time.sleep(0.005)
+            hold(f"owner{gate}", f"release{gate}")
         if outcome == "refusal":
             raise wake.NotWoken("refused_uncertain", "fixture could not verify ownership")
         return {"app": "/Fixture/ChatGPT.app"}
@@ -60,6 +63,16 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
     wake.queue_binary = lambda: "/fixture/codex"
     wake.ownership = ownership
     wake.subprocess.run = command
+    run_wake = wake.run_wake
+
+    def run(*args, **kwargs):
+        result = run_wake(*args, **kwargs)
+        point = f"finalizing{owners}"
+        if point in gates:
+            hold(point, f"release-{point}")
+        return result
+
+    wake.run_wake = run
     mcp.serve(actor=actor)
 
 
