@@ -6,16 +6,26 @@ from pathlib import Path
 import sqlite3
 import sys
 
+WAKE_DISABLED = "wake was turned off before queueing"
+
 
 def main(path, wake):
     command = json.load(sys.stdin)
     uri = Path(path).absolute().as_uri() + "?mode=rw"
     with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db, db:
-        claim = db.execute("UPDATE wake_queue_launches SET started=1 WHERE wake_id=? AND started=0 "
-                           "AND EXISTS (SELECT 1 FROM wake_queue_checks WHERE wake_id=? AND checked_at IS NOT NULL)",
-                           (wake, wake))
-        if not claim.rowcount:
+        # Serialize the opt-in read and launch claim with wake off.
+        db.execute("BEGIN IMMEDIATE")
+        opt_in = db.execute(
+            "SELECT o.enabled FROM wake_queue_launches l JOIN wake_queue_checks q USING (wake_id) "
+            "JOIN wake_signals s ON s.id=l.wake_id LEFT JOIN wake_optins o ON o.chat=s.chat "
+            "WHERE l.wake_id=? AND l.started=0 AND l.error IS NULL AND q.checked_at IS NOT NULL",
+            (wake,)).fetchone()
+        if opt_in is None:
             return 1
+        if not opt_in[0]:
+            db.execute("UPDATE wake_queue_launches SET error=? WHERE wake_id=?", (WAKE_DISABLED, wake))
+            return 1
+        db.execute("UPDATE wake_queue_launches SET started=1 WHERE wake_id=?", (wake,))
     try:
         os.execvp(command[0], command)
     except OSError as exc:

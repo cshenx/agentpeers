@@ -24,6 +24,7 @@ import time
 import uuid
 
 from . import native
+from ._wake_queue import WAKE_DISABLED
 from .addressing import codex_session_key
 from .config import setting, connection, connection_env
 from .retirement import retired_routes, route_key
@@ -551,7 +552,7 @@ def _wait_for_queue(db, wake, deadline):
 def _pending_wake_ineligibility(db, chat, wake, now, *, retired=(), wait=True):
     """Check the work already attached to a reservation in the caller's transaction."""
     if not enabled(db, chat):
-        return "wake was turned off before queueing"
+        return WAKE_DISABLED
     current = db.execute("SELECT rowid,created,state FROM wake_signals WHERE chat=? AND id=?", (chat, wake)).fetchone()
     if current is None:
         return "the wake reservation no longer exists"
@@ -743,6 +744,7 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
     collected = []
     skipped = None
     deadline = None
+    skip_flag = "followup_skipped" if is_followup else "initial_skipped"
 
     def can_wait():
         return deadline is None or time.monotonic() < deadline
@@ -775,8 +777,7 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
                 # Publish the decision so the launcher can claim it before exec.
                 db.execute("UPDATE wake_queue_checks SET checked_at=? WHERE wake_id=?", (now, wake))
                 return None  # Release the transaction before invoking the queue.
-            flag = "followup_skipped" if is_followup else "initial_skipped"
-            outcome = {**detail, flag: True, "reason": reason}
+            outcome = {**detail, skip_flag: True, "reason": reason}
             # Keep the terminal state readable by older clients.
             record_outcome("failed", outcome, now)
         skipped = outcome
@@ -796,6 +797,8 @@ def complete_wake(db, wake, chat, *, requested_to, root, is_followup=False):
         break
     if skipped is not None:
         return None
+    if state == "failed" and detail.get("reason") == WAKE_DISABLED:
+        detail[skip_flag] = True
     recover_exact = (state == "refused_retired" and detail.get("retired_name_only")
                      and detail["queue_attempted"] is False)
     while True:

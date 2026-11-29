@@ -3,11 +3,22 @@ import importlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shlex
 import signal
 import subprocess
 import sys
 import time
+
+
+def hold(root, message_id, point, release):
+    (root / f"{message_id}.{point}").touch()
+    release = root / f"{message_id}.{release}"
+    deadline = time.monotonic() + 10
+    while not release.exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"fixture did not release {point} gate")
+        time.sleep(0.005)
 
 
 def main(source, package, actor, chat, message_id, named, outcome, gates):
@@ -20,23 +31,13 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
     owners = 0
     run_command = subprocess.run
 
-    def hold(point, release):
-        (root / f"{message_id}.{point}").touch()
-        release = root / f"{message_id}.{release}"
-        deadline = time.monotonic() + 10
-        while not release.exists():
-            if time.monotonic() >= deadline:
-                raise AssertionError(f"fixture did not release {point} gate")
-
-            time.sleep(0.005)
-
     def ownership(ident):
         nonlocal owners
         assert ident == chat.split(":", 1)[1], ident
         owners += 1
         gate = str(owners)
         if gate in gates:
-            hold(f"owner{gate}", f"release{gate}")
+            hold(root, message_id, f"owner{gate}", f"release{gate}")
         if outcome == "kill at ownership":
             os.kill(os.getpid(), signal.SIGKILL)
         if outcome == "refusal":
@@ -45,16 +46,19 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
 
     def no_route(*args, **kwargs):
         if "delivery" in gates:
-            hold("delivery", "releasedelivery")
+            hold(root, message_id, "delivery", "releasedelivery")
         raise native.Unavailable("fixture has no live route", code="desktop_ipc_unsupported",
                                  live_delivery_attempted=False)
 
     def command(argv, **kwargs):
         ident = chat.split(":", 1)[1]
+        if argv[0] == sys.executable and "preclaim" in gates:
+            # Pause in the spawned child before entering the actual launcher.
+            argv = [*argv[:3], __file__, "--preclaim", message_id, *argv[3:]]
         if argv[0] in (sys.executable, "/bin/ps"):
             return run_command(argv, **kwargs)
         if argv[0] == "/usr/bin/open" and "opening" in gates:
-            hold("opening", "release-opening")
+            hold(root, message_id, "opening", "release-opening")
             if outcome == "kill after launch":
                 os.kill(os.getpid(), signal.SIGKILL)
         with (root / "queue-effects.jsonl").open("a") as effects:
@@ -85,7 +89,7 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
 
         def launch(db, root, ident, argv, env):
             if "prelaunch" in gates:
-                hold("prelaunch", "release-prelaunch")
+                hold(root, message_id, "prelaunch", "release-prelaunch")
                 if outcome == "kill before launch":
                     os.kill(os.getpid(), signal.SIGKILL)
             if "real-queue" in gates:
@@ -116,7 +120,7 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
         result = run_wake(*args, **kwargs)
         point = f"finalizing{owners}"
         if point in gates:
-            hold(point, f"release-{point}")
+            hold(root, message_id, point, f"release-{point}")
         return result
 
     wake.run_wake = run
@@ -124,4 +128,9 @@ def main(source, package, actor, chat, message_id, named, outcome, gates):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    if sys.argv[1] == "--preclaim":
+        hold(Path.cwd(), sys.argv[2], "preclaim", "release-preclaim")
+        sys.argv = sys.argv[3:]
+        runpy.run_path(sys.argv[0], run_name="__main__")
+    else:
+        main(*sys.argv[1:])

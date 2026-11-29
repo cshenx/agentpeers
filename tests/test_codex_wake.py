@@ -180,6 +180,42 @@ class Base(unittest.TestCase):
                 resume.set()
             return named.result(timeout=10)
 
+    def fixture_send(self, root, ident, to, *, legacy=False, named="", outcome="queued", gates=""):
+        return self.fixture_mcp(root, A, "send_message", fixture_id=ident, legacy=legacy, named=named,
+                                outcome=outcome, gates=gates, to=to, id=ident, message="fixture message",
+                                scope="test only", expects="ack")
+
+    def fixture_mcp(self, root, actor, tool, *, fixture_id="", legacy=False, chat=C, named="",
+                    outcome="queued", gates="", **arguments):
+        source, package, version = ROOT, "agentpeers", "0.11.5"
+        if legacy:
+            source = Path(self.legacy.__file__).resolve().parents[1]
+            package, version = "_agentpeers_0114", "0.11.4"
+        requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                     "params": {"name": tool, "arguments": arguments}}]
+        proc = run_process([sys.executable, "-I", "-B", str(Path(__file__).with_name("codex_wake_fixture.py")),
+                            str(source), package, actor, chat, fixture_id, named, outcome, gates],
+                           input="".join(json.dumps(request) + "\n" for request in requests),
+                           env={"AGENTPEERS_HOME": str(root), "CODEX_HOME": str(root / "codex"),
+                                "CLAUDE_CONFIG_DIR": str(root / "claude")},
+                           cwd=root, check=True, text=True, capture_output=True, timeout=20)
+        initialized, response = map(json.loads, proc.stdout.splitlines())
+        self.assertEqual(initialized["result"]["serverInfo"]["version"], version)
+        result = response["result"]
+        self.assertFalse(result.get("isError"), result)
+        return json.loads(result["content"][0]["text"])
+
+    def wait_for_fixture_owner(self, root, ident, gate, pending):
+        self.wait_for_fixture_gate(root, ident, f"owner{gate}", pending)
+
+    def wait_for_fixture_gate(self, root, ident, gate, pending):
+        reached = root / f"{ident}.{gate}"
+        deadline = time.monotonic() + 5
+        while not reached.exists() and not pending.done() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(reached.exists(), pending.result() if pending.done() else f"{gate} gate timed out")
+
 
 class WakeText(unittest.TestCase):
     def test_wake_text_is_pinned_byte_for_byte(self):
@@ -293,6 +329,41 @@ class OptIn(Base):
         fake = Fake()
         self.send(fake)
         self.assertEqual(fake.calls, [])
+
+    def test_cli_opt_out_before_launcher_claim_leaves_message_unread(self):
+        for target in (C, "--all"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, {"AGENTPEERS_HOME": directory}), Bridge() as bridge, \
+                 ThreadPoolExecutor(max_workers=1) as worker:
+                root = bridge.root
+                ident = str(uuid.uuid4())
+                codex_wake.turn_on(bridge.db, C)
+                pending = worker.submit(self.fixture_send, root, ident, C, gates="real-queue,preclaim")
+                try:
+                    self.wait_for_fixture_gate(root, ident, "preclaim", pending)
+                    wake = bridge.get(ident)["wake"]
+                    self.assertEqual(wake["state"], "queueing")
+                    checked_at, started = bridge.db.execute(
+                        "SELECT q.checked_at,l.started FROM wake_queue_checks q "
+                        "JOIN wake_queue_launches l USING (wake_id) WHERE wake_id=?", (wake["id"],)).fetchone()
+                    self.assertIsNotNone(checked_at)
+                    self.assertEqual(started, 0)
+                    off = run_process([sys.executable, "-B", "-m", "agentpeers", "wake", "off", target],
+                                      env={"AGENTPEERS_HOME": str(root), "CLAUDE_CONFIG_DIR": str(root / "claude")},
+                                      cwd=ROOT, check=True, text=True, capture_output=True, timeout=5)
+                    self.assertEqual(json.loads(off.stdout)["chats"][0]["wake"], "off")
+                finally:
+                    (root / f"{ident}.release-preclaim").touch()
+
+                saved = pending.result(timeout=10)
+                self.assertFalse((root / "queue-effects.jsonl").exists())
+                self.assertIsNone(saved["read_at"])
+                self.assertEqual(saved["wake"]["id"], wake["id"])
+                self.assertEqual(saved["wake"]["state"], "initial_skipped")
+                self.assertEqual(saved["wake"]["detail"]["reason"], "wake was turned off before queueing")
+                self.assertIs(saved["wake"]["detail"]["queue_attempted"], False)
+                self.assertIs(saved["wake"]["detail"]["link_attempted"], False)
+                self.assertEqual(saved["wake"], bridge.get(ident)["wake"])
 
     def test_environment_off_overrides_everything(self):
         codex_wake.turn_on(self.bridge.db, C, None)
@@ -820,42 +891,6 @@ mcp.serve(actor=sys.argv[2])
             return result
         self.assertFalse(result.get("isError"), result)
         return json.loads(result["content"][0]["text"])
-
-    def fixture_send(self, root, ident, to, *, legacy=False, named="", outcome="queued", gates=""):
-        return self.fixture_mcp(root, A, "send_message", fixture_id=ident, legacy=legacy, named=named,
-                                outcome=outcome, gates=gates, to=to, id=ident, message="fixture message",
-                                scope="test only", expects="ack")
-
-    def fixture_mcp(self, root, actor, tool, *, fixture_id="", legacy=False, chat=C, named="",
-                    outcome="queued", gates="", **arguments):
-        source, package, version = ROOT, "agentpeers", "0.11.5"
-        if legacy:
-            source = Path(self.legacy.__file__).resolve().parents[1]
-            package, version = "_agentpeers_0114", "0.11.4"
-        requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize"},
-                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                     "params": {"name": tool, "arguments": arguments}}]
-        proc = run_process([sys.executable, "-I", "-B", str(Path(__file__).with_name("codex_wake_fixture.py")),
-                            str(source), package, actor, chat, fixture_id, named, outcome, gates],
-                           input="".join(json.dumps(request) + "\n" for request in requests),
-                           env={"AGENTPEERS_HOME": str(root), "CODEX_HOME": str(root / "codex"),
-                                "CLAUDE_CONFIG_DIR": str(root / "claude")},
-                           cwd=root, check=True, text=True, capture_output=True, timeout=20)
-        initialized, response = map(json.loads, proc.stdout.splitlines())
-        self.assertEqual(initialized["result"]["serverInfo"]["version"], version)
-        result = response["result"]
-        self.assertFalse(result.get("isError"), result)
-        return json.loads(result["content"][0]["text"])
-
-    def wait_for_fixture_owner(self, root, ident, gate, pending):
-        self.wait_for_fixture_gate(root, ident, f"owner{gate}", pending)
-
-    def wait_for_fixture_gate(self, root, ident, gate, pending):
-        reached = root / f"{ident}.{gate}"
-        deadline = time.monotonic() + 5
-        while not reached.exists() and not pending.done() and time.monotonic() < deadline:
-            time.sleep(0.005)
-        self.assertTrue(reached.exists(), pending.result() if pending.done() else f"{gate} gate timed out")
 
     def test_overlapping_exact_and_named_wakes_queue_once(self):
         alternate = "codex:" + uuid.UUID(IDENT).hex.upper()
