@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 def launch_as(name, *args, python=sys.executable):
     # macOS ps reports the argv[0] supplied by the launcher as the command name.
-    return ["/bin/bash", "-c", 'exec -a "$1" "${@:2}"', "launcher", "/fixture/" + name,
+    return ["/bin/bash", "-c", 'exec -a "$1" "${@:2}"', "launcher", name if name.startswith("/") else "/fixture/" + name,
             python, __file__, *args]
 
 
@@ -56,6 +56,7 @@ def claude_process(mode, session, ident):
     pid = os.getpid()
     home = Path(os.environ["CLAUDE_CONFIG_DIR"])
     python = os.environ["FIXTURE_PYTHON"]
+    claude = os.environ["FIXTURE_CLAUDE"]
     with ExitStack() as stack:
         if mode != "absent":
             sock = stack.enter_context(socket.socket(socket.AF_UNIX))
@@ -81,17 +82,21 @@ def claude_process(mode, session, ident):
             if mode == "competitor":
                 command = launch_as("codex", "wait", session, ident, python=python)
             else:
-                command = launch_as("claude", "legacy-peer", os.environ["FIXTURE_INNER_SESSION"], python=python)
+                command = launch_as("claude", "legacy-peer", os.environ["FIXTURE_INNER_SESSION"], python=claude)
             rival = stack.enter_context(subprocess.Popen(command, stdin=subprocess.PIPE,
                                                         stdout=subprocess.PIPE, text=True))
             stack.callback(rival.stdin.close)
             if not select.select([rival.stdout], [], [], 5)[0] or rival.stdout.readline().strip() != "ready":
                 raise AssertionError("competing process did not start")
-        if mode == "nested":
-            command = launch_as("claude", "current", os.environ["FIXTURE_INNER_SESSION"], ident, python=python)
-        elif mode.startswith("nested-"):
-            os.environ["FIXTURE_SENDER"] = "claude:" + session
-            command = launch_as("claude", mode.removeprefix("nested-"), os.environ["FIXTURE_INNER_SESSION"], python=python)
+        if mode == "nested" or mode.startswith("nested-"):
+            inner_args = [os.environ["FIXTURE_INNER_SESSION"]]
+            if mode == "nested":
+                inner_args.append(ident)
+            else:
+                os.environ["FIXTURE_SENDER"] = "claude:" + session
+            command = launch_as(os.environ["FIXTURE_INNER_ALIAS"],
+                                "current" if mode == "nested" else mode.removeprefix("nested-"), *inner_args,
+                                python=os.environ.get("FIXTURE_INNER_EXECUTABLE", claude))
         else:
             command = [python, __file__, "probe", session, ident]
         # Keep a real Bash parent in the tree for the sender's ownership scan.
@@ -99,6 +104,8 @@ def claude_process(mode, session, ident):
                                          text=True, timeout=15)
         result = json.loads(output)
         result["claude_pids"].insert(0, pid)
+        comm = subprocess.check_output(["/bin/ps", "-o", "comm=", "-p", str(pid)], text=True, timeout=3).strip()
+        result.setdefault("claude_commands", []).insert(0, comm)
         if rival is not None:
             result["competitor"] = rival.pid
         return result

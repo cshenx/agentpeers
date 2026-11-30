@@ -1,16 +1,20 @@
 """Native transports. Never open or edit an agent's conversation database."""
-import hashlib
+import ctypes
 from datetime import datetime
+from functools import lru_cache
+import hashlib
 import json
 import os
 import platform
 from pathlib import Path
 import plistlib
 import queue
+import re
 import socket
 import stat
 import struct
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -22,6 +26,7 @@ from .desktop_wake import enabled as desktop_wake_enabled
 
 MAX_BYTES = 256_000
 DISCOVERY_BUDGETS = (12, 6)
+SENDER_SHELLS = {"/bin/sh", "/bin/bash", "/bin/zsh"}
 
 
 class Unavailable(Exception):
@@ -56,17 +61,57 @@ def claude_home():
     return connection().claude_home
 
 
+@lru_cache(maxsize=1)
+def _proc_pidpath():
+    proc_pidpath = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath
+    proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    proc_pidpath.restype = ctypes.c_int
+    return proc_pidpath
+
+
 def process(pid):
-    """(parent PID, ps command name) of a live process, or None when unreadable."""
+    """Return the parent PID and kernel executable path, or None when unreadable."""
+    if sys.platform != "darwin":
+        return None
     try:
-        result = subprocess.run(["/bin/ps", "-o", "ppid=,comm=", "-p", str(pid)],
+        result = subprocess.run(["/bin/ps", "-o", "ppid=", "-p", str(pid)],
                                 capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
+        parent = result.stdout.strip()
+        if result.returncode or not parent.isdecimal():
+            return None
+        path = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
+        size = _proc_pidpath()(pid, path, len(path))
+    except (AttributeError, OSError, subprocess.SubprocessError):
         return None
-    parts = result.stdout.strip().split(None, 1)
-    if result.returncode or len(parts) != 2 or not parts[0].isdigit():
+    if not 0 < size < len(path) or size != len(path.value) or not path.value.startswith(b"/"):
         return None
-    return int(parts[0]), parts[1]
+    return int(parent), os.fsdecode(path.value)
+
+
+def claude_ancestor(pid, *, snapshot=None):
+    """Return the nearest Claude's PID, process info and verified session ID."""
+    sessions = {row["pid"]: row["id"] for row in claude_sessions(require_start=True)}
+    for _ in range(30):
+        if pid < 2:
+            return None
+        info = process(pid)
+        if info is None or (snapshot is not None and (pid not in snapshot or info[0] != snapshot[pid][0])):
+            raise Unavailable("cannot verify the sender's process ancestry")
+        parent, executable = info
+        if executable in SENDER_SHELLS and pid not in sessions:
+            pid = parent
+            continue
+        path = Path(executable)
+        versioned_install = (path.parts[-3:-1] == ("claude", "versions")
+                             and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", path.name))
+        if path.name in {"claude", ".claude-wrapped"} or versioned_install:
+            return pid, info, sessions.get(pid)
+        if pid in sessions:
+            raise Unavailable("cannot match the nearest Claude registration to a verified executable")
+        # An unfamiliar executable could be Claude installed under another name.
+        # It cannot prove that the caller belongs to a more distant ancestor.
+        return None
+    return None
 
 
 def claude_sessions(*, require_start=False):

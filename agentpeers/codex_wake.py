@@ -447,37 +447,30 @@ def rollout(ident):
     return found[0]
 
 
-def is_sender_process(pid, ancestry, processes, claude_pid):
+def is_sender_process(pid, ancestry, processes, claude):
     parent, command = processes[pid]
     if pid not in ancestry and (parent not in ancestry or command != processes[parent][1]):
         return False
     info = native.process(pid)
     if not info or info[0] != parent:
         return False
-    if info[1] in {"/bin/sh", "/bin/bash", "/bin/zsh"}:
+    if info[1] in native.SENDER_SHELLS:
         # A shell can fork a subshell that inherits its command, alongside the sender.
         # For that case, verify the wrapper's parent link and the shared executable too.
         return pid in ancestry or native.process(parent) == (processes[parent][0], info[1])
-    # On macOS comm can reflect argv[0], so the name alone proves nothing.
-    return pid == claude_pid and Path(info[1]).name == "claude"
+    return (pid, info) == claude
 
 
-def claude_sender_pid(sender, ancestors, processes):
+def verified_claude_sender(sender, parent, processes):
     """Verify the first Claude ancestor against the sender of this wake."""
     try:
-        sessions = {row["pid"]: row["id"] for row in native.claude_sessions(require_start=True)}
+        claude = native.claude_ancestor(parent, snapshot=processes)
     except native.Unavailable:
         return None
-    for pid in ancestors:
-        info = native.process(pid)
-        if not info or info[0] != processes[pid][0]:
-            return None
-        # An unregistered Claude still marks the boundary of this session.
-        # ps comm can reflect argv[0], so its name cannot establish identity.
-        if Path(info[1]).name == "claude":
-            return pid if sessions.get(pid) == sender else None
-        if pid in sessions:
-            return None
+    if claude:
+        pid, info, session = claude
+        if session == sender:
+            return pid, info
     return None
 
 
@@ -536,16 +529,16 @@ def ownership(ident, *, sender):
         ancestry.append(pid)
         pid = processes[pid][0]
     ancestors = ancestry[1:]
-    claude_pid = None
+    claude = None
     if sender.startswith("claude:") and any(int(pid) in ancestors for pid in naming if pid not in holders):
-        claude_pid = claude_sender_pid(sender, ancestors, processes)
+        claude = verified_claude_sender(sender, ancestors[0], processes)
     owners = []
     queue_args = f" queue --thread {ident} --message {WAKE_TEXT}"
     for pid in dict.fromkeys(holders + naming):
         if not pid.isdigit():
             raise NotWoken("refused_uncertain", "unreadable process id " + repr(pid))
         candidate = int(pid)
-        if pid not in holders and (candidate == wake_pid or is_sender_process(candidate, ancestry, processes, claude_pid)):
+        if pid not in holders and (candidate == wake_pid or is_sender_process(candidate, ancestry, processes, claude)):
             continue
         # The argv identifies a possible AgentPeers queue, not its reservation.
         # Use it only to decide whether to wait and run a fresh ownership scan.

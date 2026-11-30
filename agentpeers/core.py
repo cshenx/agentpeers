@@ -1,7 +1,6 @@
 import json
 import logging
 import os
-from pathlib import Path
 import sqlite3
 import stat
 import time
@@ -642,24 +641,15 @@ def current_actor():
         return setting("SESSION")
     # Claude Code's Bash/MCP children can identify their native session by ancestry.
     try:
-        known = {row["pid"]: row["id"] for row in native.claude_sessions(require_start=True)}
-    except native.Unavailable:
-        if os.environ.get("CODEX_THREAD_ID"):
-            return "codex:" + os.environ["CODEX_THREAD_ID"]
-        raise
-    pid = os.getppid()
-    for _ in range(15):
-        if pid in known:
-            return known[pid]
-        if pid < 2:
-            break
-        info = native.process(pid)
-        if info is None:
-            break
-        parent, command = info
-        if Path(command).name == "claude":
+        ancestor = native.claude_ancestor(os.getppid())
+        if ancestor:
+            _, _, actor = ancestor
+            if actor:
+                return actor
             raise ValueError("cannot verify the nearest Claude session's registration")
-        pid = parent
+    except native.Unavailable:
+        if not os.environ.get("CODEX_THREAD_ID"):
+            raise
     if os.environ.get("CODEX_THREAD_ID"):
         return "codex:" + os.environ["CODEX_THREAD_ID"]
     raise ValueError("cannot identify this session; specify --from runtime:UUID or AGENTPEERS_SESSION")

@@ -3001,7 +3001,8 @@ mcp.serve(actor=sys.argv[2])
 
 @unittest.skipUnless(sys.platform == "darwin", "uses macOS ps and lsof")
 class MacOSClaudeOwnership(unittest.TestCase):
-    def run_launcher(self, mode):
+    def run_launcher(self, mode, *, outer_alias="claude", inner_alias="claude",
+                     executable=".claude-wrapped", opaque_inner=False):
         with tempfile.TemporaryDirectory(prefix="ap-owner-", dir="/private/tmp") as folder:
             root = Path(folder)
             claude_home = root / "claude"
@@ -3012,20 +3013,34 @@ class MacOSClaudeOwnership(unittest.TestCase):
             rollout.parent.mkdir(parents=True)
             rollout.write_text("{}\n")
             outer, inner = str(uuid.uuid4()), str(uuid.uuid4())
+            # Execute a disposable Mach-O under a separate name from its argv[0].
+            # The probe itself uses the original interpreter.
+            claude = root / "bin" / executable
+            claude.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(sys._base_executable, claude)
+            claude.chmod(0o700)
             env = {"PATH": os.defpath, "HOME": folder, "CLAUDE_CONFIG_DIR": str(claude_home),
                    "CODEX_HOME": str(codex_home), "LC_ALL": "C", "TZ": "UTC", "PYTHONDONTWRITEBYTECODE": "1",
                    "FIXTURE_TARGET": ident, "FIXTURE_ROLLOUT": str(rollout), "FIXTURE_INNER_SESSION": inner,
-                   "FIXTURE_PYTHON": sys.executable}
+                   "PYTHONHOME": sys.base_prefix, "FIXTURE_PYTHON": sys.executable,
+                   "FIXTURE_CLAUDE": str(claude), "FIXTURE_INNER_ALIAS": inner_alias}
+            if opaque_inner:
+                inner_executable = root / "fixture-runtime"
+                shutil.copyfile(claude, inner_executable)
+                inner_executable.chmod(0o700)
+                env["FIXTURE_INNER_EXECUTABLE"] = str(inner_executable)
             if mode == "unrelated":
                 env["FIXTURE_DISCOVERY"] = "1"
-            result = run_process(launch_as("claude", mode, outer, ident), cwd=ROOT, env=env,
+            result = run_process(launch_as(outer_alias, mode, outer, ident, python=str(claude)), cwd=ROOT, env=env,
                                  capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout), "claude:" + outer, "claude:" + inner
 
-    def assert_refused_process(self, result, pid, name="claude"):
+    def assert_refused_process(self, result, pid, name=None):
         self.assertEqual(result["state"], "refused_owner", result)
-        self.assertIn(f"process {pid} (/fixture/{name})", result["reason"])
+        self.assertIn(f"process {pid} (", result["reason"])
+        if name:
+            self.assertIn(name + ")", result["reason"])
 
     def test_identified_claude_bash_sender_may_name_target(self):
         result, outer, _ = self.run_launcher("current")
@@ -3039,12 +3054,33 @@ class MacOSClaudeOwnership(unittest.TestCase):
         self.assert_refused_process(result, outer_pid)
 
     def test_unverified_inner_claude_cannot_exempt_outer_even_if_only_outer_names_target(self):
-        for mode in ("nested-stale", "nested-absent", "nested-missing_start"):
-            with self.subTest(mode=mode):
-                result, _, _ = self.run_launcher(mode)
-                outer_pid, _ = result["claude_pids"]
-                self.assertIsNone(result["actor"], result)
-                self.assert_refused_process(result, outer_pid)
+        for inner_alias in ("claude", "claude-code", "fixture-session", "/bin/bash"):
+            for mode in ("nested-stale", "nested-absent", "nested-missing_start"):
+                with self.subTest(mode=mode, inner_alias=inner_alias):
+                    result, _, _ = self.run_launcher(mode, inner_alias=inner_alias)
+                    outer_pid, _ = result["claude_pids"]
+                    self.assertEqual(Path(result["claude_commands"][1]).name, Path(inner_alias).name)
+                    self.assertIsNone(result["actor"], result)
+                    self.assert_refused_process(result, outer_pid, "/.claude-wrapped")
+
+    def test_verified_claude_sender_may_use_an_alternate_launcher(self):
+        for executable in ("claude", ".claude-wrapped", "share/claude/versions/2.1.292"):
+            with self.subTest(executable=executable):
+                result, outer, _ = self.run_launcher("current", outer_alias="fixture-session", executable=executable)
+                self.assertEqual(result["claude_commands"], ["/fixture/fixture-session"])
+                self.assertEqual(result["actor"], outer, result)
+                self.assertEqual(result["state"], "allowed", result)
+
+    def test_unknown_inner_executable_cannot_exempt_outer(self):
+        result, _, _ = self.run_launcher("nested-absent", inner_alias="fixture-session", opaque_inner=True)
+        self.assertIsNone(result["actor"], result)
+        self.assert_refused_process(result, result["claude_pids"][0], "/.claude-wrapped")
+
+    def test_unregistered_claude_cannot_get_the_shell_exemption(self):
+        result, _, _ = self.run_launcher("absent", outer_alias="/bin/bash")
+        self.assertEqual(result["claude_commands"], ["/bin/bash"])
+        self.assertIsNone(result["actor"], result)
+        self.assert_refused_process(result, result["claude_pids"][0], "/.claude-wrapped")
 
     def test_missing_absent_or_stale_registration_cannot_prove_sender(self):
         for mode in ("missing_start", "absent", "stale"):
@@ -3076,7 +3112,7 @@ class MacOSClaudeOwnership(unittest.TestCase):
     def test_competing_process_naming_target_still_blocks(self):
         result, outer, _ = self.run_launcher("competitor")
         self.assertEqual(result["actor"], outer, result)
-        self.assert_refused_process(result, result["competitor"], "codex")
+        self.assert_refused_process(result, result["competitor"])
 
 
 class Ownership(Base):
@@ -3101,6 +3137,9 @@ class Ownership(Base):
                       302: (1, APP + "/Contents/MacOS/ChatGPT"),
                       400: (401, "/opt/homebrew/bin/codex"), 401: (402, "/bin/zsh"), 402: (1, "/Applications/Ghostty.app/Contents/MacOS/ghostty"),
                       500: (401, APP + "/Contents/Resources/codex-cli/bin/codex")}
+        lookup = patch.object(native, "process", side_effect=self.table.get)
+        lookup.start()
+        self.more.append(lookup)
         self.holders, self.lsof, self.listing = ["300"], None, ["1 0 /sbin/launchd"]
 
     def tearDown(self):
@@ -3118,9 +3157,6 @@ class Ownership(Base):
             return subprocess.CompletedProcess(argv, code, out, err)
         if argv == ["/bin/ps", "-axww", "-o", "pid=,ppid=,command="]:
             return subprocess.CompletedProcess(argv, 0, "\n".join(self.listing) + "\n", "")
-        if argv[:3] == ["/bin/ps", "-o", "ppid=,comm="]:
-            row = self.table.get(int(argv[-1]))
-            return subprocess.CompletedProcess(argv, 0 if row else 1, "%d %s\n" % row if row else "", "")
         raise AssertionError("unexpected command " + repr(argv))
 
     def check(self, sender=A):
@@ -3236,6 +3272,18 @@ class Ownership(Base):
         self.refused("refused_owner", "process 91 (/fixture/claude)")
         self.refused("refused_owner", "process 90 (/fixture/claude)",
                      sender=native.claude_sessions.return_value[-1]["id"])
+
+    def test_unreadable_intermediate_process_cannot_exempt_outer_claude(self):
+        self.claude_sender()
+        self.listing[2] = self.listing[2].replace("101 90 ", "101 89 ", 1)
+        self.listing.append("89 90 /fixture/launcher")
+        self.table[101] = (89, "/bin/zsh")
+        self.refused("refused_owner", "process 90 (/fixture/claude)")
+
+    def test_registration_conflicting_with_shell_identity_cannot_exempt_outer_claude(self):
+        self.claude_sender()
+        native.claude_sessions.return_value.append({"pid": 101, "id": "claude:" + str(uuid.uuid4())})
+        self.refused("refused_owner", "process 90 (/fixture/claude)")
 
     def test_forked_sender_shell_with_inherited_command_can_queue_a_wake(self):
         self.sender_with_forked_shell()
