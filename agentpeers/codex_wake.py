@@ -454,7 +454,7 @@ def is_sender_process(pid, ancestry, processes, claude):
     info = native.process(pid)
     if not info or info[0] != parent:
         return False
-    if info[1] in native.SENDER_SHELLS:
+    if native.is_sender_shell(info[1]):
         # A shell can fork a subshell that inherits its command, alongside the sender.
         # For that case, verify the wrapper's parent link and the shared executable too.
         return pid in ancestry or native.process(parent) == (processes[parent][0], info[1])

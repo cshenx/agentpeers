@@ -100,7 +100,7 @@ def claude_process(mode, session, ident):
         else:
             command = [python, __file__, "probe", session, ident]
         # Keep a real Bash parent in the tree for the sender's ownership scan.
-        output = subprocess.check_output(["/bin/bash", "-c", '"$@"; exit $?', "bash", *command],
+        output = subprocess.check_output([os.environ["FIXTURE_SHELL"], "-c", '"$@"; exit $?', "bash", *command],
                                          text=True, timeout=15)
         result = json.loads(output)
         result["claude_pids"].insert(0, pid)

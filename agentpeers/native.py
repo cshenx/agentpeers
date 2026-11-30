@@ -27,6 +27,7 @@ from .desktop_wake import enabled as desktop_wake_enabled
 MAX_BYTES = 256_000
 DISCOVERY_BUDGETS = (12, 6)
 SENDER_SHELLS = {"/bin/sh", "/bin/bash", "/bin/zsh"}
+HOMEBREW_BASH = re.compile(r"/(?:opt/homebrew|usr/local)/Cellar/bash/[0-9]+(?:\.[0-9]+)+(?:_[0-9]+)?/bin/bash")
 
 
 class Unavailable(Exception):
@@ -88,6 +89,11 @@ def process(pid):
     return int(parent), os.fsdecode(path.value)
 
 
+def is_sender_shell(executable):
+    # libproc reports the versioned Homebrew binary behind the launch symlink.
+    return executable in SENDER_SHELLS or HOMEBREW_BASH.fullmatch(executable) is not None
+
+
 def claude_ancestor(pid, *, snapshot=None):
     """Return the nearest Claude's PID, process info and verified session ID."""
     sessions = {row["pid"]: row["id"] for row in claude_sessions(require_start=True)}
@@ -98,7 +104,7 @@ def claude_ancestor(pid, *, snapshot=None):
         if info is None or (snapshot is not None and (pid not in snapshot or info[0] != snapshot[pid][0])):
             raise Unavailable("cannot verify the sender's process ancestry")
         parent, executable = info
-        if executable in SENDER_SHELLS and pid not in sessions:
+        if is_sender_shell(executable) and pid not in sessions:
             pid = parent
             continue
         path = Path(executable)

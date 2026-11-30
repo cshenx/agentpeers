@@ -3002,7 +3002,7 @@ mcp.serve(actor=sys.argv[2])
 @unittest.skipUnless(sys.platform == "darwin", "uses macOS ps and lsof")
 class MacOSClaudeOwnership(unittest.TestCase):
     def run_launcher(self, mode, *, outer_alias="claude", inner_alias="claude",
-                     executable=".claude-wrapped", opaque_inner=False):
+                     executable=".claude-wrapped", opaque_inner=False, shell="/bin/bash"):
         with tempfile.TemporaryDirectory(prefix="ap-owner-", dir="/private/tmp") as folder:
             root = Path(folder)
             claude_home = root / "claude"
@@ -3023,9 +3023,10 @@ class MacOSClaudeOwnership(unittest.TestCase):
                    "CODEX_HOME": str(codex_home), "LC_ALL": "C", "TZ": "UTC", "PYTHONDONTWRITEBYTECODE": "1",
                    "FIXTURE_TARGET": ident, "FIXTURE_ROLLOUT": str(rollout), "FIXTURE_INNER_SESSION": inner,
                    "PYTHONHOME": sys.base_prefix, "FIXTURE_PYTHON": sys.executable,
-                   "FIXTURE_CLAUDE": str(claude), "FIXTURE_INNER_ALIAS": inner_alias}
+                   "FIXTURE_CLAUDE": str(claude), "FIXTURE_INNER_ALIAS": inner_alias, "FIXTURE_SHELL": shell}
             if opaque_inner:
-                inner_executable = root / "fixture-runtime"
+                inner_executable = root / "Cellar/bash/5.3.9/bin/bash"
+                inner_executable.parent.mkdir(parents=True)
                 shutil.copyfile(claude, inner_executable)
                 inner_executable.chmod(0o700)
                 env["FIXTURE_INNER_EXECUTABLE"] = str(inner_executable)
@@ -3046,6 +3047,16 @@ class MacOSClaudeOwnership(unittest.TestCase):
         result, outer, _ = self.run_launcher("current")
         self.assertEqual(result["actor"], outer, result)
         self.assertEqual(result["state"], "allowed", result)
+
+    def test_identified_claude_sender_behind_homebrew_bash(self):
+        for prefix in (Path("/opt/homebrew"), Path("/usr/local")):
+            shell = prefix / "opt/bash/bin/bash"
+            if shell.is_file() and shell.resolve().is_relative_to(prefix / "Cellar/bash"):
+                break
+        else:
+            self.skipTest("Homebrew Bash is not installed at a standard prefix")
+        result, outer, _ = self.run_launcher("current", outer_alias="fixture-session", shell=str(shell))
+        self.assertEqual((result["actor"], result["state"]), (outer, "allowed"), result)
 
     def test_different_registered_outer_claude_still_blocks(self):
         result, _, inner = self.run_launcher("nested")
@@ -3072,7 +3083,9 @@ class MacOSClaudeOwnership(unittest.TestCase):
                 self.assertEqual(result["state"], "allowed", result)
 
     def test_unknown_inner_executable_cannot_exempt_outer(self):
-        result, _, _ = self.run_launcher("nested-absent", inner_alias="fixture-session", opaque_inner=True)
+        alias = "/opt/homebrew/Cellar/bash/5.3.9/bin/bash"
+        result, _, _ = self.run_launcher("nested-absent", inner_alias=alias, opaque_inner=True)
+        self.assertEqual(result["claude_commands"][1], alias)
         self.assertIsNone(result["actor"], result)
         self.assert_refused_process(result, result["claude_pids"][0], "/.claude-wrapped")
 
@@ -3292,6 +3305,16 @@ class Ownership(Base):
         self.assertEqual(message["wake"]["state"], "queued", message["wake"])
         self.assertEqual(message["wake"]["detail"]["owner"]["rollout_held_by_app"], [300])
         self.assertEqual(calls, [self.queue_argv(), self.open_argv()])
+
+    def test_forked_homebrew_bash_requires_matching_parent_and_executable(self):
+        self.sender_with_forked_shell()
+        bash = "/usr/local/Cellar/bash/5.3.9_1/bin/bash"
+        self.table.update({101: (90, bash), 102: (101, bash)})
+        self.assertEqual(self.check()["app_processes"], [])
+        with patch.dict(self.table, {102: (101, "/usr/local/Cellar/bash/5.3.9/bin/bash")}):
+            self.refused("refused_owner", "process 102")
+        with patch.dict(self.table, {102: (90, bash)}):
+            self.refused("refused_owner", "process 102")
 
     def test_forked_sender_shell_with_alternate_spelling_can_queue_a_wake(self):
         recipient = "codex:urn:uuid:" + IDENT.upper()
