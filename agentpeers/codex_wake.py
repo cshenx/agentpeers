@@ -419,25 +419,12 @@ class NotWoken(Exception):
         self.queue_process_seen = queue_process_seen
 
 
-def process(pid):
-    """(parent PID, ps command name) of a live process, or None when unreadable."""
-    try:
-        result = subprocess.run(["/bin/ps", "-o", "ppid=,comm=", "-p", str(pid)],
-                                capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    parts = result.stdout.strip().split(None, 1)
-    if result.returncode or len(parts) != 2 or not parts[0].isdigit():
-        return None
-    return int(parts[0]), parts[1]
-
-
 def app_owned(pid, app):
     """True when every process from pid up to the app's own launchd-started main process is inside the app
     bundle; False for anything else, such as a terminal; None when the chain cannot be read."""
     contents, main = app.rstrip("/") + "/Contents/", app.rstrip("/") + "/Contents/MacOS/"
     for _ in range(20):
-        info = process(pid)
+        info = native.process(pid)
         if info is None:
             return None
         parent, executable = info
@@ -464,26 +451,33 @@ def is_sender_process(pid, ancestry, processes, claude_pid):
     parent, command = processes[pid]
     if pid not in ancestry and (parent not in ancestry or command != processes[parent][1]):
         return False
-    info = process(pid)
+    info = native.process(pid)
     if not info or info[0] != parent:
         return False
     if info[1] in {"/bin/sh", "/bin/bash", "/bin/zsh"}:
         # A shell can fork a subshell that inherits its command, alongside the sender.
         # For that case, verify the wrapper's parent link and the shared executable too.
-        return pid in ancestry or process(parent) == (processes[parent][0], info[1])
+        return pid in ancestry or native.process(parent) == (processes[parent][0], info[1])
     # On macOS comm can reflect argv[0], so the name alone proves nothing.
     return pid == claude_pid and Path(info[1]).name == "claude"
 
 
-def claude_sender_pid(sender, ancestors):
-    """Match the nearest registered Claude ancestor to the sender of this wake."""
+def claude_sender_pid(sender, ancestors, processes):
+    """Verify the first Claude ancestor against the sender of this wake."""
     try:
-        sessions = {row["pid"]: row["id"] for row in native.claude_sessions()}
+        sessions = {row["pid"]: row["id"] for row in native.claude_sessions(require_start=True)}
     except native.Unavailable:
         return None
     for pid in ancestors:
+        info = native.process(pid)
+        if not info or info[0] != processes[pid][0]:
+            return None
+        # An unregistered Claude still marks the boundary of this session.
+        # ps comm can reflect argv[0], so its name cannot establish identity.
+        if Path(info[1]).name == "claude":
+            return pid if sessions.get(pid) == sender else None
         if pid in sessions:
-            return pid if sessions[pid] == sender else None
+            return None
     return None
 
 
@@ -544,7 +538,7 @@ def ownership(ident, *, sender):
     ancestors = ancestry[1:]
     claude_pid = None
     if sender.startswith("claude:") and any(int(pid) in ancestors for pid in naming if pid not in holders):
-        claude_pid = claude_sender_pid(sender, ancestors)
+        claude_pid = claude_sender_pid(sender, ancestors, processes)
     owners = []
     queue_args = f" queue --thread {ident} --message {WAKE_TEXT}"
     for pid in dict.fromkeys(holders + naming):
@@ -561,7 +555,7 @@ def ownership(ident, *, sender):
             raise NotWoken("refused_uncertain", "could not trace process " + pid + " to its parent",
                            queue_process_seen=queue_process_seen)
         if not owned:
-            info = process(int(pid))
+            info = native.process(candidate)
             raise NotWoken("refused_owner", "process " + pid + " (" + (info[1] if info else "unknown") +
                            ") outside the desktop app holds or names this chat",
                            queue_process_seen=queue_process_seen)

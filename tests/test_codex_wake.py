@@ -3014,7 +3014,10 @@ class MacOSClaudeOwnership(unittest.TestCase):
             outer, inner = str(uuid.uuid4()), str(uuid.uuid4())
             env = {"PATH": os.defpath, "HOME": folder, "CLAUDE_CONFIG_DIR": str(claude_home),
                    "CODEX_HOME": str(codex_home), "LC_ALL": "C", "TZ": "UTC", "PYTHONDONTWRITEBYTECODE": "1",
-                   "FIXTURE_ROLLOUT": str(rollout), "FIXTURE_INNER_SESSION": inner, "FIXTURE_PYTHON": sys.executable}
+                   "FIXTURE_TARGET": ident, "FIXTURE_ROLLOUT": str(rollout), "FIXTURE_INNER_SESSION": inner,
+                   "FIXTURE_PYTHON": sys.executable}
+            if mode == "unrelated":
+                env["FIXTURE_DISCOVERY"] = "1"
             result = run_process(launch_as("claude", mode, outer, ident), cwd=ROOT, env=env,
                                  capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -3035,14 +3038,35 @@ class MacOSClaudeOwnership(unittest.TestCase):
         self.assertEqual(result["actor"], inner, result)
         self.assert_refused_process(result, outer_pid)
 
+    def test_unverified_inner_claude_cannot_exempt_outer_even_if_only_outer_names_target(self):
+        for mode in ("nested-stale", "nested-absent", "nested-missing_start"):
+            with self.subTest(mode=mode):
+                result, _, _ = self.run_launcher(mode)
+                outer_pid, _ = result["claude_pids"]
+                self.assertIsNone(result["actor"], result)
+                self.assert_refused_process(result, outer_pid)
+
     def test_missing_absent_or_stale_registration_cannot_prove_sender(self):
         for mode in ("missing_start", "absent", "stale"):
             with self.subTest(mode=mode):
                 result, _, _ = self.run_launcher(mode)
                 self.assertIsNone(result["actor"], result)
                 self.assert_refused_process(result, result["claude_pids"][0])
-                if mode == "missing_start":
-                    self.assertIn("lacks a process start time", result["identity_error"])
+
+    def test_unrelated_legacy_registration_preserves_discovery_and_healthy_sender(self):
+        result, sender, legacy = self.run_launcher("unrelated")
+        self.assertEqual(result["actor"], sender, result)
+        self.assertEqual(result["state"], "allowed", result)
+        names = result["names"]
+        self.assertEqual(names["fixture-sender"], sender)
+        self.assertEqual(names["fixture-legacy"], legacy)
+        self.assertTrue(names["fixture-codex"].startswith("codex:"), names)
+        self.assertEqual(result["cli"]["errors"], [])
+        self.assertEqual({row["id"] for row in result["cli"]["sessions"]}, {sender, legacy})
+        listed = result["mcp"]
+        self.assertEqual(listed["errors"], [])
+        self.assertEqual(listed["discovery_status"], "complete")
+        self.assertEqual({row["id"] for row in listed["sessions"]}, set(names.values()))
 
     def test_identified_claude_holding_rollout_still_blocks(self):
         result, outer, _ = self.run_launcher("holder")

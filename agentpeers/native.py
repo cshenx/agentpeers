@@ -56,7 +56,20 @@ def claude_home():
     return connection().claude_home
 
 
-def claude_sessions():
+def process(pid):
+    """(parent PID, ps command name) of a live process, or None when unreadable."""
+    try:
+        result = subprocess.run(["/bin/ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                                capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    parts = result.stdout.strip().split(None, 1)
+    if result.returncode or len(parts) != 2 or not parts[0].isdigit():
+        return None
+    return int(parts[0]), parts[1]
+
+
+def claude_sessions(*, require_start=False):
     registry = claude_home() / "sessions"
     try:
         paths = list(registry.iterdir())
@@ -76,34 +89,34 @@ def claude_sessions():
             pid = data["pid"]
             if type(pid) is not int or pid < 2 or path.stem != str(pid):
                 continue
+            # Legacy rows can advertise routes, but cannot prove sender identity.
+            recorded = data.get("procStart")
+            if not recorded and require_start:
+                continue
             sock = owned_path(data["messagingSocketPath"], stat.S_ISSOCK)
             try:
                 os.kill(pid, 0)
             except PermissionError as exc:
                 raise Unavailable("cannot verify Claude processes from this sandbox; use host access") from exc
-            # A stale registry entry must not address a recycled PID.
-            recorded = data.get("procStart")
-            if not isinstance(recorded, str) or not recorded.strip():
-                raise Unavailable("Claude's messaging registration lacks a process start time; discovery is incomplete")
-            try:
-                start = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)],
-                                       capture_output=True, text=True, timeout=3,
-                                       env={**os.environ, "TZ": "UTC", "LC_ALL": "C"})
-            except subprocess.TimeoutExpired as exc:
-                raise Unavailable("Claude process identity check timed out; discovery is incomplete") from exc
-            if start.returncode != 0:
+            if recorded:
+                if not isinstance(recorded, str):
+                    raise Unavailable("Claude process identity format is unsupported; no message submitted")
                 try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
+                    start = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)],
+                                           capture_output=True, text=True, timeout=3,
+                                           env={**os.environ, "TZ": "UTC", "LC_ALL": "C"})
+                except subprocess.TimeoutExpired as exc:
+                    raise Unavailable("Claude process identity check timed out; discovery is incomplete") from exc
+                if start.returncode != 0:
+                    os.kill(pid, 0)  # A disappeared process is handled below.
+                    raise Unavailable("cannot verify Claude process start time; use host access")
+                try:
+                    actual = datetime.strptime(" ".join(start.stdout.split()), "%a %b %d %H:%M:%S %Y")
+                    recorded = datetime.strptime(" ".join(recorded.split()), "%a %b %d %H:%M:%S %Y")
+                except ValueError as exc:
+                    raise Unavailable("Claude process identity format is unsupported; no message submitted") from exc
+                if actual != recorded:
                     continue
-                raise Unavailable("cannot verify Claude process start time; use host access")
-            try:
-                actual = datetime.strptime(" ".join(start.stdout.split()), "%a %b %d %H:%M:%S %Y")
-                recorded = datetime.strptime(" ".join(recorded.split()), "%a %b %d %H:%M:%S %Y")
-            except ValueError as exc:
-                raise Unavailable("Claude process identity format is unsupported; no message submitted") from exc
-            if actual != recorded:
-                continue
             found.append({"id": "claude:" + data["sessionId"], "runtime": "claude",
                           "name": data.get("name") or str(pid), "name_address": data.get("name"), "cwd": data.get("cwd"),
                           "status": data.get("status", "unknown"), "pid": pid,
