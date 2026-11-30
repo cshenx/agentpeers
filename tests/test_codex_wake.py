@@ -27,7 +27,7 @@ from agentpeers import codex_wake, native
 from agentpeers.codex_wake import _launch_queue as launch_queue
 from agentpeers.core import Bridge, AUTHORITY
 from agentpeers.desktop_wake import enabled as desktop_wake_enabled, policy
-from codex_wake_owner_fixture import launch_as
+from codex_wake_owner_fixture import run_ownership_fixture
 
 ROOT = Path(__file__).resolve().parent.parent
 C = "codex:" + str(uuid.uuid4())
@@ -3001,6 +3001,15 @@ mcp.serve(actor=sys.argv[2])
 
 @unittest.skipUnless(sys.platform == "darwin", "uses macOS ps and lsof")
 class MacOSClaudeOwnership(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        build = tempfile.TemporaryDirectory(prefix="ap-owner-build-")
+        cls.addClassCleanup(build.cleanup)
+        cls.launcher = Path(build.name) / "launcher"
+        source = Path(__file__).with_name("codex_wake_owner_launcher.c")
+        subprocess.run(["/usr/bin/cc", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(cls.launcher)],
+                       check=True, timeout=30)
+
     def run_launcher(self, mode, *, outer_alias="claude", inner_alias="claude",
                      executable=".claude-wrapped", opaque_inner=False, shell="/bin/bash"):
         with tempfile.TemporaryDirectory(prefix="ap-owner-", dir="/private/tmp") as folder:
@@ -3017,25 +3026,22 @@ class MacOSClaudeOwnership(unittest.TestCase):
             # The probe itself uses the original interpreter.
             claude = root / "bin" / executable
             claude.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(sys._base_executable, claude)
-            claude.chmod(0o700)
+            shutil.copy(self.launcher, claude)
             env = {"PATH": os.defpath, "HOME": folder, "CLAUDE_CONFIG_DIR": str(claude_home),
                    "CODEX_HOME": str(codex_home), "LC_ALL": "C", "TZ": "UTC", "PYTHONDONTWRITEBYTECODE": "1",
-                   "FIXTURE_TARGET": ident, "FIXTURE_ROLLOUT": str(rollout), "FIXTURE_INNER_SESSION": inner,
-                   "PYTHONHOME": sys.base_prefix, "FIXTURE_PYTHON": sys.executable,
-                   "FIXTURE_CLAUDE": str(claude), "FIXTURE_INNER_ALIAS": inner_alias, "FIXTURE_SHELL": shell}
+                   "FIXTURE_TARGET": ident}
+            inner_executable = claude
             if opaque_inner:
                 inner_executable = root / "Cellar/bash/5.3.9/bin/bash"
                 inner_executable.parent.mkdir(parents=True)
-                shutil.copyfile(claude, inner_executable)
-                inner_executable.chmod(0o700)
-                env["FIXTURE_INNER_EXECUTABLE"] = str(inner_executable)
+                shutil.copy(self.launcher, inner_executable)
             if mode == "unrelated":
                 env["FIXTURE_DISCOVERY"] = "1"
-            result = run_process(launch_as(outer_alias, mode, outer, ident, python=str(claude)), cwd=ROOT, env=env,
-                                 capture_output=True, text=True, timeout=30)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return json.loads(result.stdout), "claude:" + outer, "claude:" + inner
+            result = run_ownership_fixture(mode, launcher=self.launcher, claude=claude,
+                                           inner_executable=inner_executable, outer_alias=outer_alias,
+                                           inner_alias=inner_alias, shell=shell, outer=outer, inner=inner,
+                                           ident=ident, rollout=rollout, env=env)
+            return result, "claude:" + outer, "claude:" + inner
 
     def assert_refused_process(self, result, pid, name=None):
         self.assertEqual(result["state"], "refused_owner", result)

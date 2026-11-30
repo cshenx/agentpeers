@@ -1,19 +1,119 @@
-"""Run disposable macOS processes through the real registry and ownership checks."""
-from contextlib import ExitStack
+"""Orchestrate macOS ownership probes from outside the fixture's process tree."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import select
-import socket
+import shutil
+import signal
 import subprocess
 import sys
 from unittest.mock import patch
 
 
-def launch_as(name, *args, python=sys.executable):
-    # macOS ps reports the argv[0] supplied by the launcher as the command name.
-    return ["/bin/bash", "-c", 'exec -a "$1" "${@:2}"', "launcher", name if name.startswith("/") else "/fixture/" + name,
-            python, __file__, *args]
+def fixture_alias(alias):
+    return alias if alias.startswith("/") else "/fixture/" + alias
+
+
+@contextmanager
+def fixture_process(executable, argv, env):
+    with subprocess.Popen(argv, executable=executable, env=env, start_new_session=True,
+                          cwd=Path(__file__).resolve().parent.parent,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+        try:
+            yield process
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+
+def ready_pid(process):
+    if select.select([process.stdout], [], [], 5)[0]:
+        ready = process.stdout.readline().split()
+        if len(ready) == 2 and ready[0] == "ready":
+            return int(ready[1])
+    raise AssertionError(f"ownership fixture {process.pid} did not start")
+
+
+def start_child(process):
+    process.stdin.write("x")
+    process.stdin.flush()
+    return ready_pid(process)
+
+
+def register(pid, session, mode, socket, env):
+    if mode == "absent":
+        return
+    entry = {"pid": pid, "sessionId": session, "messagingSocketPath": str(socket),
+             "name": "fixture-legacy" if mode == "legacy-peer" else "fixture-sender"}
+    if mode == "stale":
+        entry["procStart"] = "Sat Jan  1 00:00:00 2000"
+    elif mode not in ("missing_start", "legacy-peer"):
+        entry["procStart"] = subprocess.check_output(
+            ["/bin/ps", "-o", "lstart=", "-p", str(pid)], text=True, timeout=3, env=env).strip()
+    (Path(env["CLAUDE_CONFIG_DIR"]) / "sessions" / f"{pid}.json").write_text(json.dumps(entry))
+
+
+def run_ownership_fixture(mode, *, launcher, claude, inner_executable, outer_alias, inner_alias, shell,
+                          outer, inner, ident, rollout, env):
+    home = Path(env["CLAUDE_CONFIG_DIR"])
+    outer_socket = "" if mode == "absent" else home / "outer.sock"
+    nested = mode == "nested" or mode.startswith("nested-")
+    probe = [sys.executable, str(Path(__file__).resolve()), inner if nested else outer]
+    # In the unverified nested cases only the outer Claude names the target.
+    # Bash must stay in the ancestry after starting its child.
+    shell_command = [shell, "-c", '"$@"; exit $?', "bash"]
+    if not nested or mode == "nested":
+        probe.append(ident)
+    child = [*shell_command, *probe]
+    if nested:
+        inner_mode = "current" if mode == "nested" else mode.removeprefix("nested-")
+        inner_socket = "" if inner_mode == "absent" else home / "inner.sock"
+        if mode != "nested":
+            env = {**env, "FIXTURE_SENDER": "claude:" + outer}
+        # The outer Bash keeps waiting while its subshell becomes the inner Claude.
+        child = [shell, "-c", '(exec -a "$1" "${@:2}"); exit $?', "bash",
+                 fixture_alias(inner_alias), str(inner_executable), str(inner_socket), "", "", *child]
+
+    peer = []
+    if mode == "competitor":
+        codex = claude.parent / "codex"
+        shutil.copy(launcher, codex)
+        peer = ["--peer", str(codex), fixture_alias("codex"), "", ident]
+    elif mode == "unrelated":
+        legacy_socket = home / "legacy.sock"
+        peer = ["--peer", str(claude), fixture_alias("claude"), str(legacy_socket), ""]
+
+    argv = [fixture_alias(outer_alias), str(outer_socket), str(rollout) if mode == "holder" else "",
+            ident, *peer, *child]
+    competitor = None
+    with fixture_process(claude, argv, env) as process:
+        outer_pid = ready_pid(process)
+        register(outer_pid, outer, "current" if nested else mode, outer_socket, env)
+        pids = [outer_pid]
+        if mode == "competitor":
+            competitor = start_child(process)
+        elif mode == "unrelated":
+            register(start_child(process), inner, "legacy-peer", legacy_socket, env)
+        if nested:
+            inner_pid = start_child(process)
+            register(inner_pid, inner, inner_mode, inner_socket, env)
+            pids.append(inner_pid)
+        commands = [subprocess.check_output(["/bin/ps", "-o", "comm=", "-p", str(pid)],
+                                            text=True, timeout=3).strip() for pid in pids]
+        output, _ = process.communicate(input="x", timeout=30)
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, argv, output=output)
+
+    result = json.loads(output)
+    result.update(claude_pids=pids, claude_commands=commands)
+    if competitor is not None:
+        result["competitor"] = competitor
+    return result
 
 
 def ownership_probe(session, ident):
@@ -21,7 +121,7 @@ def ownership_probe(session, ident):
     from agentpeers import codex_wake, native
     from agentpeers.core import current_actor
 
-    result = {"claude_pids": []}
+    result = {}
     try:
         result["actor"] = current_actor()
     except (native.Unavailable, ValueError) as exc:
@@ -52,74 +152,5 @@ def ownership_probe(session, ident):
     return result
 
 
-def claude_process(mode, session, ident):
-    pid = os.getpid()
-    home = Path(os.environ["CLAUDE_CONFIG_DIR"])
-    python = os.environ["FIXTURE_PYTHON"]
-    claude = os.environ["FIXTURE_CLAUDE"]
-    with ExitStack() as stack:
-        if mode != "absent":
-            sock = stack.enter_context(socket.socket(socket.AF_UNIX))
-            socket_path = home / (str(pid) + ".sock")
-            sock.bind(str(socket_path))
-            sock.listen(1)
-            entry = {"pid": pid, "sessionId": session, "messagingSocketPath": str(socket_path),
-                     "name": "fixture-legacy" if mode == "legacy-peer" else "fixture-sender"}
-            if mode == "stale":
-                entry["procStart"] = "Sat Jan  1 00:00:00 2000"
-            elif mode not in ("missing_start", "legacy-peer"):
-                entry["procStart"] = subprocess.check_output(
-                    ["/bin/ps", "-o", "lstart=", "-p", str(pid)], text=True, timeout=3).strip()
-            (home / "sessions" / (str(pid) + ".json")).write_text(json.dumps(entry))
-        if mode == "legacy-peer":
-            print("ready", flush=True)
-            sys.stdin.read()
-            return
-        if mode == "holder":
-            stack.enter_context(open(os.environ["FIXTURE_ROLLOUT"]))
-        rival = None
-        if mode in ("competitor", "unrelated"):
-            if mode == "competitor":
-                command = launch_as("codex", "wait", session, ident, python=python)
-            else:
-                command = launch_as("claude", "legacy-peer", os.environ["FIXTURE_INNER_SESSION"], python=claude)
-            rival = stack.enter_context(subprocess.Popen(command, stdin=subprocess.PIPE,
-                                                        stdout=subprocess.PIPE, text=True))
-            stack.callback(rival.stdin.close)
-            if not select.select([rival.stdout], [], [], 5)[0] or rival.stdout.readline().strip() != "ready":
-                raise AssertionError("competing process did not start")
-        if mode == "nested" or mode.startswith("nested-"):
-            inner_args = [os.environ["FIXTURE_INNER_SESSION"]]
-            if mode == "nested":
-                inner_args.append(ident)
-            else:
-                os.environ["FIXTURE_SENDER"] = "claude:" + session
-            command = launch_as(os.environ["FIXTURE_INNER_ALIAS"],
-                                "current" if mode == "nested" else mode.removeprefix("nested-"), *inner_args,
-                                python=os.environ.get("FIXTURE_INNER_EXECUTABLE", claude))
-        else:
-            command = [python, __file__, "probe", session, ident]
-        # Keep a real Bash parent in the tree for the sender's ownership scan.
-        output = subprocess.check_output([os.environ["FIXTURE_SHELL"], "-c", '"$@"; exit $?', "bash", *command],
-                                         text=True, timeout=15)
-        result = json.loads(output)
-        result["claude_pids"].insert(0, pid)
-        comm = subprocess.check_output(["/bin/ps", "-o", "comm=", "-p", str(pid)], text=True, timeout=3).strip()
-        result.setdefault("claude_commands", []).insert(0, comm)
-        if rival is not None:
-            result["competitor"] = rival.pid
-        return result
-
-
 if __name__ == "__main__":
-    mode, session, *_ = sys.argv[1:]
-    ident = os.environ["FIXTURE_TARGET"]
-    if mode == "wait":
-        print("ready", flush=True)
-        sys.stdin.read()
-    elif mode == "probe":
-        print(json.dumps(ownership_probe(session, ident)))
-    elif mode == "legacy-peer":
-        claude_process(mode, session, ident)
-    else:
-        print(json.dumps(claude_process(mode, session, ident)))
+    print(json.dumps(ownership_probe(sys.argv[1], os.environ["FIXTURE_TARGET"])))
