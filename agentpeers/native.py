@@ -1,16 +1,20 @@
 """Native transports. Never open or edit an agent's conversation database."""
-import hashlib
+import ctypes
 from datetime import datetime
+from functools import lru_cache
+import hashlib
 import json
 import os
 import platform
 from pathlib import Path
 import plistlib
 import queue
+import re
 import socket
 import stat
 import struct
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -22,6 +26,8 @@ from .desktop_wake import enabled as desktop_wake_enabled
 
 MAX_BYTES = 256_000
 DISCOVERY_BUDGETS = (12, 6)
+SENDER_SHELLS = {"/bin/sh", "/bin/bash", "/bin/zsh"}
+HOMEBREW_BASH = re.compile(r"/(?:opt/homebrew|usr/local)/Cellar/bash/[0-9]+(?:\.[0-9]+)+(?:_[0-9]+)?/bin/bash")
 
 
 class Unavailable(Exception):
@@ -56,7 +62,65 @@ def claude_home():
     return connection().claude_home
 
 
-def claude_sessions():
+@lru_cache(maxsize=1)
+def _proc_pidpath():
+    proc_pidpath = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath
+    proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    proc_pidpath.restype = ctypes.c_int
+    return proc_pidpath
+
+
+def process(pid):
+    """Return the parent PID and kernel executable path, or None when unreadable."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        result = subprocess.run(["/bin/ps", "-o", "ppid=", "-p", str(pid)],
+                                capture_output=True, text=True, timeout=5)
+        parent = result.stdout.strip()
+        if result.returncode or not parent.isdecimal():
+            return None
+        path = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
+        size = _proc_pidpath()(pid, path, len(path))
+    except (AttributeError, OSError, subprocess.SubprocessError):
+        return None
+    if not 0 < size < len(path) or size != len(path.value) or not path.value.startswith(b"/"):
+        return None
+    return int(parent), os.fsdecode(path.value)
+
+
+def is_sender_shell(executable):
+    # libproc reports the versioned Homebrew binary behind the launch symlink.
+    return executable in SENDER_SHELLS or HOMEBREW_BASH.fullmatch(executable) is not None
+
+
+def claude_ancestor(pid, *, snapshot=None):
+    """Return the nearest Claude's PID, process info and verified session ID."""
+    sessions = {row["pid"]: row["id"] for row in claude_sessions(require_start=True)}
+    for _ in range(30):
+        if pid < 2:
+            return None
+        info = process(pid)
+        if info is None or (snapshot is not None and (pid not in snapshot or info[0] != snapshot[pid][0])):
+            raise Unavailable("cannot verify the sender's process ancestry")
+        parent, executable = info
+        if is_sender_shell(executable) and pid not in sessions:
+            pid = parent
+            continue
+        path = Path(executable)
+        versioned_install = (path.parts[-3:-1] == ("claude", "versions")
+                             and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", path.name))
+        if path.name in {"claude", ".claude-wrapped"} or versioned_install:
+            return pid, info, sessions.get(pid)
+        if pid in sessions:
+            raise Unavailable("cannot match the nearest Claude registration to a verified executable")
+        # An unfamiliar executable could be Claude installed under another name.
+        # It cannot prove that the caller belongs to a more distant ancestor.
+        return None
+    return None
+
+
+def claude_sessions(*, require_start=False):
     registry = claude_home() / "sessions"
     try:
         paths = list(registry.iterdir())
@@ -76,32 +140,34 @@ def claude_sessions():
             pid = data["pid"]
             if type(pid) is not int or pid < 2 or path.stem != str(pid):
                 continue
+            # Legacy rows can advertise routes, but cannot prove sender identity.
+            recorded = data.get("procStart")
+            if not recorded and require_start:
+                continue
+            sock = owned_path(data["messagingSocketPath"], stat.S_ISSOCK)
             try:
                 os.kill(pid, 0)
             except PermissionError as exc:
                 raise Unavailable("cannot verify Claude processes from this sandbox; use host access") from exc
-            # A stale registry entry must not address a recycled PID.
-            if data.get("procStart"):
+            if recorded:
+                if not isinstance(recorded, str):
+                    raise Unavailable("Claude process identity format is unsupported; no message submitted")
                 try:
-                    start = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
+                    start = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)],
                                            capture_output=True, text=True, timeout=3,
                                            env={**os.environ, "TZ": "UTC", "LC_ALL": "C"})
                 except subprocess.TimeoutExpired as exc:
                     raise Unavailable("Claude process identity check timed out; discovery is incomplete") from exc
                 if start.returncode != 0:
-                    try:
-                        os.kill(pid, 0)
-                    except ProcessLookupError:
-                        continue
+                    os.kill(pid, 0)  # A disappeared process is handled below.
                     raise Unavailable("cannot verify Claude process start time; use host access")
                 try:
                     actual = datetime.strptime(" ".join(start.stdout.split()), "%a %b %d %H:%M:%S %Y")
-                    recorded = datetime.strptime(" ".join(data["procStart"].split()), "%a %b %d %H:%M:%S %Y")
+                    recorded = datetime.strptime(" ".join(recorded.split()), "%a %b %d %H:%M:%S %Y")
                 except ValueError as exc:
                     raise Unavailable("Claude process identity format is unsupported; no message submitted") from exc
                 if actual != recorded:
                     continue
-            sock = owned_path(data["messagingSocketPath"], stat.S_ISSOCK)
             found.append({"id": "claude:" + data["sessionId"], "runtime": "claude",
                           "name": data.get("name") or str(pid), "name_address": data.get("name"), "cwd": data.get("cwd"),
                           "status": data.get("status", "unknown"), "pid": pid,

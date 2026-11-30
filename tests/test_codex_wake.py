@@ -27,6 +27,7 @@ from agentpeers import codex_wake, native
 from agentpeers.codex_wake import _launch_queue as launch_queue
 from agentpeers.core import Bridge, AUTHORITY
 from agentpeers.desktop_wake import enabled as desktop_wake_enabled, policy
+from codex_wake_owner_fixture import run_ownership_fixture
 
 ROOT = Path(__file__).resolve().parent.parent
 C = "codex:" + str(uuid.uuid4())
@@ -127,7 +128,7 @@ class Base(unittest.TestCase):
         entered, resume = threading.Event(), threading.Event()
         message_id = str(uuid.uuid4())
 
-        def owner(ident):
+        def owner(ident, *, sender):
             if not entered.is_set():
                 entered.set()
                 if not resume.wait(10):
@@ -155,7 +156,7 @@ class Base(unittest.TestCase):
         entered, resume = threading.Event(), threading.Event()
         inventory = [{"id": C, "runtime": "codex", "name_address": NAME, "surface": "shared-server"}]
 
-        def owner(ident):
+        def owner(ident, *, sender):
             if not entered.is_set():
                 entered.set()
                 if not resume.wait(10):
@@ -188,7 +189,7 @@ class Base(unittest.TestCase):
 
     def fixture_mcp(self, root, actor, tool, *, fixture_id="", legacy=False, chat=C, named="",
                     outcome="queued", gates="", **arguments):
-        source, package, version = ROOT, "agentpeers", "0.11.5"
+        source, package, version = ROOT, "agentpeers", "0.11.6"
         if legacy:
             source = Path(self.legacy.__file__).resolve().parents[1]
             package, version = "_agentpeers_0114", "0.11.4"
@@ -559,7 +560,7 @@ class WakeOnSend(Base):
                 update = root / "next.json"
                 update.write_text(contents)
 
-                def owner(ident):
+                def owner(ident, *, sender):
                     # Replace the active roster during ownership, after the send's earlier checks.
                     update.replace(roster)
                     return {"app": APP}
@@ -572,7 +573,7 @@ class WakeOnSend(Base):
                     self.assertEqual(message["wake"]["state"], state)
                     roster.write_text("[]")
                     reused = self.send(fake, to=address, ident=message["id"])
-                ownership.assert_called_once_with(IDENT)
+                ownership.assert_called_once_with(IDENT, sender=A)
                 self.assertEqual(fake.calls, [])
                 self.assertFalse(message["wake"]["detail"]["queue_attempted"])
                 self.assertFalse(message["wake"]["detail"]["link_attempted"])
@@ -2950,7 +2951,7 @@ mcp.serve(actor=sys.argv[2])
         fake = Fake()
         codex_wake.turn_on(self.bridge.db, C)
         with self.legacy.Bridge() as old, patch.object(self.legacy.native, "codex_sessions", return_value=[]):
-            def collect(_):
+            def collect(_, *, sender):
                 self.assertEqual(len(self.bridge.inbox(C, unread=True)), 1)
                 return {"app": APP}
 
@@ -2998,6 +2999,141 @@ mcp.serve(actor=sys.argv[2])
             self.assertEqual(current.get(message["id"])["receipt"], "read")
 
 
+@unittest.skipUnless(sys.platform == "darwin", "uses macOS ps and lsof")
+class MacOSClaudeOwnership(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        build = tempfile.TemporaryDirectory(prefix="ap-owner-build-")
+        cls.addClassCleanup(build.cleanup)
+        cls.launcher = Path(build.name) / "launcher"
+        source = Path(__file__).with_name("codex_wake_owner_launcher.c")
+        subprocess.run(["/usr/bin/cc", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(cls.launcher)],
+                       check=True, timeout=30)
+
+    def run_launcher(self, mode, *, outer_alias="claude", inner_alias="claude",
+                     executable=".claude-wrapped", opaque_inner=False, shell="/bin/bash"):
+        with tempfile.TemporaryDirectory(prefix="ap-owner-", dir="/private/tmp") as folder:
+            root = Path(folder)
+            claude_home = root / "claude"
+            (claude_home / "sessions").mkdir(parents=True)
+            codex_home = root / "codex"
+            ident = str(uuid.uuid4())
+            rollout = codex_home / "sessions" / "2026" / "11" / "29" / f"rollout-test-{ident}.jsonl"
+            rollout.parent.mkdir(parents=True)
+            rollout.write_text("{}\n")
+            outer, inner = str(uuid.uuid4()), str(uuid.uuid4())
+            # Execute a disposable Mach-O under a separate name from its argv[0].
+            # The probe itself uses the original interpreter.
+            claude = root / "bin" / executable
+            claude.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(self.launcher, claude)
+            env = {"PATH": os.defpath, "HOME": folder, "CLAUDE_CONFIG_DIR": str(claude_home),
+                   "CODEX_HOME": str(codex_home), "LC_ALL": "C", "TZ": "UTC", "PYTHONDONTWRITEBYTECODE": "1",
+                   "FIXTURE_TARGET": ident}
+            inner_executable = claude
+            if opaque_inner:
+                inner_executable = root / "Cellar/bash/5.3.9/bin/bash"
+                inner_executable.parent.mkdir(parents=True)
+                shutil.copy(self.launcher, inner_executable)
+            if mode == "unrelated":
+                env["FIXTURE_DISCOVERY"] = "1"
+            result = run_ownership_fixture(mode, launcher=self.launcher, claude=claude,
+                                           inner_executable=inner_executable, outer_alias=outer_alias,
+                                           inner_alias=inner_alias, shell=shell, outer=outer, inner=inner,
+                                           ident=ident, rollout=rollout, env=env)
+            return result, "claude:" + outer, "claude:" + inner
+
+    def assert_refused_process(self, result, pid, name=None):
+        self.assertEqual(result["state"], "refused_owner", result)
+        self.assertIn(f"process {pid} (", result["reason"])
+        if name:
+            self.assertIn(name + ")", result["reason"])
+
+    def test_identified_claude_bash_sender_may_name_target(self):
+        result, outer, _ = self.run_launcher("current")
+        self.assertEqual(result["actor"], outer, result)
+        self.assertEqual(result["state"], "allowed", result)
+
+    def test_identified_claude_sender_behind_homebrew_bash(self):
+        for prefix in (Path("/opt/homebrew"), Path("/usr/local")):
+            shell = prefix / "opt/bash/bin/bash"
+            if shell.is_file() and shell.resolve().is_relative_to(prefix / "Cellar/bash"):
+                break
+        else:
+            self.skipTest("Homebrew Bash is not installed at a standard prefix")
+        result, outer, _ = self.run_launcher("current", outer_alias="fixture-session", shell=str(shell))
+        self.assertEqual((result["actor"], result["state"]), (outer, "allowed"), result)
+
+    def test_different_registered_outer_claude_still_blocks(self):
+        result, _, inner = self.run_launcher("nested")
+        outer_pid, _ = result["claude_pids"]
+        self.assertEqual(result["actor"], inner, result)
+        self.assert_refused_process(result, outer_pid)
+
+    def test_unverified_inner_claude_cannot_exempt_outer_even_if_only_outer_names_target(self):
+        for inner_alias in ("claude", "claude-code", "fixture-session", "/bin/bash"):
+            for mode in ("nested-stale", "nested-absent", "nested-missing_start"):
+                with self.subTest(mode=mode, inner_alias=inner_alias):
+                    result, _, _ = self.run_launcher(mode, inner_alias=inner_alias)
+                    outer_pid, _ = result["claude_pids"]
+                    self.assertEqual(Path(result["claude_commands"][1]).name, Path(inner_alias).name)
+                    self.assertIsNone(result["actor"], result)
+                    self.assert_refused_process(result, outer_pid, "/.claude-wrapped")
+
+    def test_verified_claude_sender_may_use_an_alternate_launcher(self):
+        for executable in ("claude", ".claude-wrapped", "share/claude/versions/2.1.292"):
+            with self.subTest(executable=executable):
+                result, outer, _ = self.run_launcher("current", outer_alias="fixture-session", executable=executable)
+                self.assertEqual(result["claude_commands"], ["/fixture/fixture-session"])
+                self.assertEqual(result["actor"], outer, result)
+                self.assertEqual(result["state"], "allowed", result)
+
+    def test_unknown_inner_executable_cannot_exempt_outer(self):
+        alias = "/opt/homebrew/Cellar/bash/5.3.9/bin/bash"
+        result, _, _ = self.run_launcher("nested-absent", inner_alias=alias, opaque_inner=True)
+        self.assertEqual(result["claude_commands"][1], alias)
+        self.assertIsNone(result["actor"], result)
+        self.assert_refused_process(result, result["claude_pids"][0], "/.claude-wrapped")
+
+    def test_unregistered_claude_cannot_get_the_shell_exemption(self):
+        result, _, _ = self.run_launcher("absent", outer_alias="/bin/bash")
+        self.assertEqual(result["claude_commands"], ["/bin/bash"])
+        self.assertIsNone(result["actor"], result)
+        self.assert_refused_process(result, result["claude_pids"][0], "/.claude-wrapped")
+
+    def test_missing_absent_or_stale_registration_cannot_prove_sender(self):
+        for mode in ("missing_start", "absent", "stale"):
+            with self.subTest(mode=mode):
+                result, _, _ = self.run_launcher(mode)
+                self.assertIsNone(result["actor"], result)
+                self.assert_refused_process(result, result["claude_pids"][0])
+
+    def test_unrelated_legacy_registration_preserves_discovery_and_healthy_sender(self):
+        result, sender, legacy = self.run_launcher("unrelated")
+        self.assertEqual(result["actor"], sender, result)
+        self.assertEqual(result["state"], "allowed", result)
+        names = result["names"]
+        self.assertEqual(names["fixture-sender"], sender)
+        self.assertEqual(names["fixture-legacy"], legacy)
+        self.assertTrue(names["fixture-codex"].startswith("codex:"), names)
+        self.assertEqual(result["cli"]["errors"], [])
+        self.assertEqual({row["id"] for row in result["cli"]["sessions"]}, {sender, legacy})
+        listed = result["mcp"]
+        self.assertEqual(listed["errors"], [])
+        self.assertEqual(listed["discovery_status"], "complete")
+        self.assertEqual({row["id"] for row in listed["sessions"]}, set(names.values()))
+
+    def test_identified_claude_holding_rollout_still_blocks(self):
+        result, outer, _ = self.run_launcher("holder")
+        self.assertEqual(result["actor"], outer, result)
+        self.assert_refused_process(result, result["claude_pids"][0])
+
+    def test_competing_process_naming_target_still_blocks(self):
+        result, outer, _ = self.run_launcher("competitor")
+        self.assertEqual(result["actor"], outer, result)
+        self.assert_refused_process(result, result["competitor"])
+
+
 class Ownership(Base):
     """Only the desktop app (or nothing) may hold the chat; anything else or any doubt refuses."""
 
@@ -3020,6 +3156,9 @@ class Ownership(Base):
                       302: (1, APP + "/Contents/MacOS/ChatGPT"),
                       400: (401, "/opt/homebrew/bin/codex"), 401: (402, "/bin/zsh"), 402: (1, "/Applications/Ghostty.app/Contents/MacOS/ghostty"),
                       500: (401, APP + "/Contents/Resources/codex-cli/bin/codex")}
+        lookup = patch.object(native, "process", side_effect=self.table.get)
+        lookup.start()
+        self.more.append(lookup)
         self.holders, self.lsof, self.listing = ["300"], None, ["1 0 /sbin/launchd"]
 
     def tearDown(self):
@@ -3037,18 +3176,15 @@ class Ownership(Base):
             return subprocess.CompletedProcess(argv, code, out, err)
         if argv == ["/bin/ps", "-axww", "-o", "pid=,ppid=,command="]:
             return subprocess.CompletedProcess(argv, 0, "\n".join(self.listing) + "\n", "")
-        if argv[:3] == ["/bin/ps", "-o", "ppid=,comm="]:
-            row = self.table.get(int(argv[-1]))
-            return subprocess.CompletedProcess(argv, 0 if row else 1, "%d %s\n" % row if row else "", "")
         raise AssertionError("unexpected command " + repr(argv))
 
-    def check(self):
+    def check(self, sender=A):
         with patch.object(codex_wake.subprocess, "run", side_effect=self.run_fake):
-            return codex_wake.ownership(IDENT)
+            return codex_wake.ownership(IDENT, sender=sender)
 
-    def refused(self, state, text):
+    def refused(self, state, text, *, sender=A):
         with self.assertRaises(codex_wake.NotWoken) as caught:
-            self.check()
+            self.check(sender)
         self.assertEqual(caught.exception.state, state)
         self.assertIn(text, str(caught.exception))
 
@@ -3099,6 +3235,75 @@ class Ownership(Base):
         self.assertEqual(message["wake"]["state"], "queued", message["wake"])
         self.assertEqual(calls, [self.queue_argv(), self.open_argv()])
 
+    def claude_sender(self):
+        self.sender_with_forked_shell()
+        self.listing[-2] = "90 1 /fixture/claude --name wake-probe-" + IDENT
+        self.table[90] = (1, "/fixture/claude")
+        native.claude_sessions.return_value = [{"pid": 90, "id": A}]
+
+    def test_identified_claude_sender_naming_the_chat_can_queue_a_wake(self):
+        self.claude_sender()
+        self.holders = ["300"]
+        message, calls = self.send_with_process_checks()
+        self.assertEqual(message["wake"]["state"], "queued", message["wake"])
+        self.assertEqual(message["wake"]["detail"]["owner"]["rollout_held_by_app"], [300])
+        self.assertEqual(calls, [self.queue_argv(), self.open_argv()])
+
+    def test_identified_claude_sender_that_holds_the_rollout_stops_the_wake(self):
+        self.claude_sender()
+        self.holders = ["90"]
+        message, calls = self.send_with_process_checks()
+        self.assertEqual(message["wake"]["state"], "refused_owner", message["wake"])
+        self.assertIn("process 90 (/fixture/claude)", message["wake"]["detail"]["reason"])
+        self.assertEqual(calls, [])
+
+    def test_naming_claude_ancestor_requires_registration_and_matching_parent(self):
+        self.claude_sender()
+        with patch.object(native, "claude_sessions", return_value=[]):
+            self.refused("refused_owner", "process 90 (/fixture/claude)")
+        with patch.object(native, "claude_sessions", side_effect=native.Unavailable("registry unreadable")):
+            self.refused("refused_owner", "process 90 (/fixture/claude)")
+        with patch.dict(self.table, {90: (2, "/fixture/claude")}):
+            self.refused("refused_owner", "process 90 (/fixture/claude)")
+        with patch.dict(self.table, {90: (1, "/fixture/codex")}):
+            self.refused("refused_owner", "process 90 (/fixture/codex)")
+
+    def test_another_registered_claude_naming_the_chat_is_refused(self):
+        self.claude_sender()
+        self.listing.append("91 1 /fixture/claude --name wake-probe-" + IDENT)
+        self.table[91] = (1, "/fixture/claude")
+        native.claude_sessions.return_value.append({"pid": 91, "id": "claude:" + str(uuid.uuid4())})
+        self.refused("refused_owner", "process 91 (/fixture/claude)")
+
+    def test_claude_ancestor_must_match_the_wake_sender(self):
+        self.claude_sender()
+        for sender in ("claude:" + str(uuid.uuid4()), OTHER):
+            with self.subTest(sender=sender):
+                self.refused("refused_owner", "process 90 (/fixture/claude)", sender=sender)
+
+    def test_outer_claude_matching_sender_cannot_override_nearer_registration(self):
+        self.claude_sender()
+        self.listing[-2] = "90 91 /fixture/claude --name wake-probe-" + IDENT
+        self.listing.append("91 1 /fixture/claude --name wake-probe-" + IDENT)
+        self.table[90] = (91, "/fixture/claude")
+        self.table[91] = (1, "/fixture/claude")
+        native.claude_sessions.return_value.append({"pid": 91, "id": "claude:" + str(uuid.uuid4())})
+        self.refused("refused_owner", "process 91 (/fixture/claude)")
+        self.refused("refused_owner", "process 90 (/fixture/claude)",
+                     sender=native.claude_sessions.return_value[-1]["id"])
+
+    def test_unreadable_intermediate_process_cannot_exempt_outer_claude(self):
+        self.claude_sender()
+        self.listing[2] = self.listing[2].replace("101 90 ", "101 89 ", 1)
+        self.listing.append("89 90 /fixture/launcher")
+        self.table[101] = (89, "/bin/zsh")
+        self.refused("refused_owner", "process 90 (/fixture/claude)")
+
+    def test_registration_conflicting_with_shell_identity_cannot_exempt_outer_claude(self):
+        self.claude_sender()
+        native.claude_sessions.return_value.append({"pid": 101, "id": "claude:" + str(uuid.uuid4())})
+        self.refused("refused_owner", "process 90 (/fixture/claude)")
+
     def test_forked_sender_shell_with_inherited_command_can_queue_a_wake(self):
         self.sender_with_forked_shell()
         self.holders = ["300"]
@@ -3106,6 +3311,16 @@ class Ownership(Base):
         self.assertEqual(message["wake"]["state"], "queued", message["wake"])
         self.assertEqual(message["wake"]["detail"]["owner"]["rollout_held_by_app"], [300])
         self.assertEqual(calls, [self.queue_argv(), self.open_argv()])
+
+    def test_forked_homebrew_bash_requires_matching_parent_and_executable(self):
+        self.sender_with_forked_shell()
+        bash = "/usr/local/Cellar/bash/5.3.9_1/bin/bash"
+        self.table.update({101: (90, bash), 102: (101, bash)})
+        self.assertEqual(self.check()["app_processes"], [])
+        with patch.dict(self.table, {102: (101, "/usr/local/Cellar/bash/5.3.9/bin/bash")}):
+            self.refused("refused_owner", "process 102")
+        with patch.dict(self.table, {102: (90, bash)}):
+            self.refused("refused_owner", "process 102")
 
     def test_forked_sender_shell_with_alternate_spelling_can_queue_a_wake(self):
         recipient = "codex:urn:uuid:" + IDENT.upper()
@@ -3267,7 +3482,7 @@ class Ownership(Base):
         codex_wake.turn_on(self.bridge.db, C, None)
         events, fake = [], Fake()
 
-        def owner(ident):
+        def owner(ident, *, sender):
             events.append("ownership")
             if len(events) > 1:  # A separate owner appears once the signal is queued.
                 raise codex_wake.NotWoken("refused_owner", "late terminal")
@@ -3302,7 +3517,7 @@ class Concurrency(Base):
         entered, resume = threading.Event(), threading.Event()
         message_id = str(uuid.uuid4())
 
-        def owner(ident):
+        def owner(ident, *, sender):
             if not entered.is_set():
                 entered.set()
                 if not resume.wait(10):

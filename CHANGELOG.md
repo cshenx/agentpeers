@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.6 — correct Claude sender ownership
+
+- Recognize a verified Claude sender process when checking wake ownership.
+
 ## 0.11.5 — more reliable wake and clearer receipts
 
 - Recognize verified forked sender shells during wake ownership checks, while continuing to refuse actual rollout holders and competing owners. Normalize Codex session IDs for mailbox and wake lookup.

@@ -1,10 +1,8 @@
 import json
 import logging
 import os
-from pathlib import Path
 import sqlite3
 import stat
-import subprocess
 import time
 import uuid
 
@@ -523,7 +521,7 @@ class Bridge:
                 self.db.execute("UPDATE message_routes SET sender_name=? WHERE message_id=?", (sender_name, ident))
             visibility = codex_wake.mailbox_visibility(self.db, recipient, expects, reply_to, self.root)
             codex_wake.after_unavailable(self.db, ident, recipient, expects, reply_to,
-                                         requested_to=requested_to, root=self.root, visibility=visibility)
+                                         sender=sender, requested_to=requested_to, root=self.root, visibility=visibility)
             return self.get(ident)
         if by_name:
             self.remember(r for r in rows if r["id"] in (sender, recipient))
@@ -618,7 +616,7 @@ class Bridge:
         if status == "unavailable" and recipient.startswith("codex:") and not detail.get("retirement_refused"):
             # Stored first, as without wake. Then at most one wake signal, never retried.
             codex_wake.after_unavailable(self.db, ident, recipient, expects, reply_to,
-                                         requested_to=requested_to, root=self.root, visibility=visibility)
+                                         sender=sender, requested_to=requested_to, root=self.root, visibility=visibility)
         return self.get(ident)
 
     def ask_dispatcher(self, assignment_id, actor, question):
@@ -643,22 +641,15 @@ def current_actor():
         return setting("SESSION")
     # Claude Code's Bash/MCP children can identify their native session by ancestry.
     try:
-        known = {row["pid"]: row["id"] for row in native.claude_sessions()}
+        ancestor = native.claude_ancestor(os.getppid())
+        if ancestor:
+            _, _, actor = ancestor
+            if actor:
+                return actor
+            raise ValueError("cannot verify the nearest Claude session's registration")
     except native.Unavailable:
-        if os.environ.get("CODEX_THREAD_ID"):
-            return "codex:" + os.environ["CODEX_THREAD_ID"]
-        raise
-    pid = os.getppid()
-    for _ in range(15):
-        if pid in known:
-            return known[pid]
-        if pid < 2:
-            break
-        result = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)],
-                                capture_output=True, text=True, timeout=3)
-        if not result.stdout.strip().isdigit():
-            break
-        pid = int(result.stdout.strip())
+        if not os.environ.get("CODEX_THREAD_ID"):
+            raise
     if os.environ.get("CODEX_THREAD_ID"):
         return "codex:" + os.environ["CODEX_THREAD_ID"]
     raise ValueError("cannot identify this session; specify --from runtime:UUID or AGENTPEERS_SESSION")

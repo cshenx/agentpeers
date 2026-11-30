@@ -12,7 +12,7 @@ from agentpeers.core import Bridge, current_actor, state_dir
 class RenameMigration(unittest.TestCase):
     def test_existing_mailbox_is_reused_without_moving_data(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {}, clear=True), \
-                patch('agentpeers.core.Path.home', return_value=Path(folder)):
+                patch.object(Path, 'home', return_value=Path(folder)):
             legacy = Path(folder) / '.local/state/peerbridge'
             legacy.mkdir(parents=True, mode=0o700)
             with Bridge() as original:
@@ -27,7 +27,7 @@ class RenameMigration(unittest.TestCase):
 
     def test_fresh_install_and_explicit_settings(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {}, clear=True), \
-                patch('agentpeers.core.Path.home', return_value=Path(folder)):
+                patch.object(Path, 'home', return_value=Path(folder)):
             self.assertEqual(state_dir(), Path(folder) / '.local/state/agentpeers')
             os.environ['PEERBRIDGE_HOME'] = folder + '/former'
             self.assertEqual(state_dir(), Path(folder) / 'former')

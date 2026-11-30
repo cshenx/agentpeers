@@ -288,6 +288,7 @@ class NativeDiscovery(unittest.TestCase):
                 "sessionId": A.split(":")[1], "messagingSocketPath": "/fixture/claude.sock",
             }))
             with patch.object(native, "claude_home", return_value=Path(home)), \
+                 patch.object(native, "owned_path", side_effect=lambda path, kind: Path(path)), \
                  patch.object(native.os, "kill"), \
                  patch.object(native.subprocess, "run", side_effect=subprocess.TimeoutExpired("ps", 3)):
                 with self.assertRaisesRegex(native.Unavailable, "discovery is incomplete"):

@@ -55,7 +55,7 @@ def main(source, package, actor, message_id, named, outcome, gates):
 
         mcp.Bridge.__init__ = init_with_assignment_gate
 
-    def ownership(ident):
+    def ownership(ident, **kwargs):
         nonlocal owners
         assert ident == chat.split(":", 1)[1], ident
         owners += 1
@@ -67,7 +67,7 @@ def main(source, package, actor, message_id, named, outcome, gates):
         if outcome == "refusal":
             raise wake.NotWoken("refused_uncertain", "fixture could not verify ownership")
         if "scan-queue" in gates or "scan-host" in gates:
-            return scan_ownership(ident)
+            return scan_ownership(ident, **kwargs)
         return {"app": "/Fixture/ChatGPT.app"}
 
     def no_route(*args, **kwargs):
@@ -80,6 +80,12 @@ def main(source, package, actor, message_id, named, outcome, gates):
         if "preassignment" in gates:
             hold(root, message_id, "preassignment", "release-preassignment")
         return {"session_id": sender, "status": "available"}
+
+    def listed_process(pid):
+        if owners == 1 and "owner-snapshot" in gates:
+            return None
+        row = listed.get(str(pid))
+        return (int(row[0]), row[1]) if row else None
 
     def command(argv, **kwargs):
         ident = chat.split(":", 1)[1]
@@ -113,10 +119,9 @@ def main(source, package, actor, message_id, named, outcome, gates):
                 rows = ["1 0 /sbin/launchd", *(f"{pid} {parent} {args}" for pid, (parent, _, args) in listed.items())]
                 return subprocess.CompletedProcess(argv, 0, "\n".join(rows), "")
             if argv[:3] == ["/bin/ps", "-o", "ppid=,comm="]:
-                if owners == 1 and "owner-snapshot" in gates:
-                    return subprocess.CompletedProcess(argv, 1, "", "")
-                parent, executable, _ = listed[argv[-1]]
-                return subprocess.CompletedProcess(argv, 0, f"{parent} {executable}\n", "")
+                # The 0.11.4 fixture still reads the parent and comm from ps.
+                row = listed_process(int(argv[-1]))
+                return subprocess.CompletedProcess(argv, 0 if row else 1, "%d %s\n" % row if row else "", "")
 
         if argv[0] in (sys.executable, "/bin/ps", "/usr/sbin/lsof"):
             return run_command(argv, **kwargs)
@@ -147,6 +152,8 @@ def main(source, package, actor, message_id, named, outcome, gates):
     native.send_codex = no_route
     if "scan-queue" in gates or "scan-host" in gates:
         native.codex_desktop_app = lambda: {"path": "/Fixture/ChatGPT.app"}
+    if "scan-queue" in gates:
+        native.process = listed_process
     wake.platform.system = lambda: "Darwin"
     if "real-queue" in gates and outcome != "missing binary":
         effect = shlex.quote(json.dumps([message_id, "queue"]))

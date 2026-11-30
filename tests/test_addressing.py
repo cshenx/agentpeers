@@ -115,7 +115,7 @@ class NamedJourney(unittest.TestCase):
                      patch.object(codex_wake, 'run_wake', return_value=('queued', {})) as wake:
                     reply = dispatch('reply', {'id': request['id'], 'message': 'done'}, actor=A)
                     socket.connect.assert_called_once()
-                    wake.assert_called_once_with(C, requested_to='builder', root=self.bridge.root,
+                    wake.assert_called_once_with(C, sender=A, requested_to='builder', root=self.bridge.root,
                                                  queue=ANY, check_eligibility=ANY)
 
                 self.assertEqual(reply['requested_to'], 'builder')
@@ -217,7 +217,7 @@ class NamedJourney(unittest.TestCase):
         with patch('agentpeers.core.codex_wake.after_unavailable') as wake:
             reply = dispatch('reply', {'id': request['id'], 'message': 'done'}, actor=A)
             wake.assert_called_once_with(ANY, reply['id'], C, 'none', request['id'],
-                                         requested_to='builder', root=self.bridge.root, visibility=ANY)
+                                         sender=A, requested_to='builder', root=self.bridge.root, visibility=ANY)
 
         submit.assert_called_once()
         target, envelope = submit.call_args.args
