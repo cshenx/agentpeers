@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.8 — Codex discovery copes with many chats
+
+- Codex discovery failed on every attempt once the stored chat list grew large: on Dec 18, 2026, 183 chats took about 14 s to list, in pages of a few seconds each, while one listing had 12 s in all and its retry 6 s. Every send or alert addressed to a Codex chat by name failed, and so did an exact-ID lookup for a chat beyond the first pages.
+- The per-response limit (12 s, both attempts) now only detects a stalled app-server child, which is replaced by a fresh read-only one when at least 5 s of the cap remain. The whole listing, both attempts together, has its own 30 s cap, so a stall still fails in bounded time. With a large inventory, a stall detected late may leave the retry too little time to finish; the error then says how many attempts ran.
+- An inbox read with named routes lists Codex chats at most once: a Codex session's own listing is reused to resolve its name, and a Claude session lists Codex chats only when its own name holds a route.
+- (0.11.7 was a withdrawn candidate and was never released.)
+
 ## 0.11.6 — correct Claude sender ownership
 
 - Recognize a verified Claude sender process when checking wake ownership.

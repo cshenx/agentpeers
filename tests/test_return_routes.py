@@ -132,6 +132,25 @@ class ReturnJourney(unittest.TestCase):
         self.assertTrue(status['mailbox_available'])
         self.assertIn('No read has been acknowledged', status['delivery_note'])
 
+    def test_claude_inbox_lists_codex_only_when_its_name_holds_a_route(self):
+        # A Claude session's inbox lists Codex chats (seconds each with many chats) only when its own name holds a
+        # route; claiming a named message then needs the full listing, as before.
+        self.bridge.db.execute("INSERT INTO messages (id,sender,recipient,body,scope,reply_to,created,status) "
+                               "VALUES ('m1',?,?, 'for the role', 'fixture', NULL, 1, 'unavailable')", (C, 'claude:' + str(uuid.uuid4())))
+        self.bridge.db.execute("INSERT INTO message_routes (message_id,requested_to,recipient_name) VALUES ('m1','role-name','role-name')")
+        self.bridge.db.commit()
+        mine = [{'id': A, 'runtime': 'claude', 'name_address': 'role-name', 'name': 'role-name'}]
+        unavailable = native.Unavailable('Codex session discovery timed out', code='codex_discovery_timeout')
+        with patch.object(native, 'claude_sessions', return_value=mine), \
+             patch.object(native, 'codex_sessions', side_effect=unavailable) as codex:
+            self.assertEqual([m['id'] for m in self.bridge.inbox(A)], [])  # cannot prove it holds the name
+        self.assertEqual(codex.call_count, 1)
+        unrelated = [{'id': A, 'runtime': 'claude', 'name_address': 'someone-else', 'name': 'someone-else'}]
+        with patch.object(native, 'claude_sessions', return_value=unrelated), \
+             patch.object(native, 'codex_sessions', side_effect=unavailable) as codex:
+            self.bridge.inbox(A)
+        codex.assert_not_called()
+
 
 class CandidateChecks(unittest.TestCase):
     def test_shared_route_requires_exact_sender_and_uses_only_read_methods(self):
