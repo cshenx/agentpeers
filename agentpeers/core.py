@@ -276,11 +276,18 @@ class Bridge:
             raise ValueError("unread must be true or false")
         key = codex_session_key(actor)
         has_names = self.db.execute("SELECT 1 FROM message_routes WHERE recipient_name IS NOT NULL LIMIT 1").fetchone()
-        name = name_for(actor) if has_names else None
+        rows = None
+        if has_names:
+            # One listing serves both lookups: each Codex listing can take many seconds.
+            try:
+                rows = inventory()
+            except native.Unavailable:
+                pass
+        name = name_for(actor, rows) if rows is not None else None
         owned = None
         if name and self.db.execute("SELECT 1 FROM message_routes WHERE recipient_name=? LIMIT 1", (name,)).fetchone():
             try:
-                target, _ = resolve_name(name)
+                target, _ = resolve_name(name, rows)
                 if codex_session_key(target["id"]) == key:
                     owned = name
             except native.Unavailable:

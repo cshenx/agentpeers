@@ -30,6 +30,8 @@ MAX_BYTES = 256_000
 # Dec 18, 2026), so the whole listing has its own, larger cap, shared by both attempts.
 DISCOVERY_BUDGETS = (12, 12)
 DISCOVERY_TOTAL = 30
+# A retry is started only with at least this much of DISCOVERY_TOTAL left; less could not list anything.
+DISCOVERY_MIN_RETRY = 5
 SENDER_SHELLS = {"/bin/sh", "/bin/bash", "/bin/zsh"}
 HOMEBREW_BASH = re.compile(r"/(?:opt/homebrew|usr/local)/Cellar/bash/[0-9]+(?:\.[0-9]+)+(?:_[0-9]+)?/bin/bash")
 
@@ -393,11 +395,14 @@ def codex_sessions(*, exact_id=None):
         except Unavailable as exc:
             if exc.diagnostics.get("code") != "codex_discovery_timeout":
                 raise
-            if attempt == 2:
-                raise Unavailable("Codex session discovery timed out after two read-only attempts. "
+            last = attempt == len(DISCOVERY_BUDGETS)
+            if last or deadline - time.monotonic() < DISCOVERY_MIN_RETRY:
+                what = ("timed out after two read-only attempts" if attempt == 2 else
+                        "did not finish within %g s in one read-only attempt" % DISCOVERY_TOTAL)
+                raise Unavailable("Codex session discovery " + what + ". "
                                   "Receiving state is unknown; no message was submitted. "
                                   "Use an exact previously verified session ID for authorized contact.",
-                                  code="codex_discovery_timeout", stage="discovery", attempts=2,
+                                  code="codex_discovery_timeout", stage="discovery", attempts=attempt,
                                   session_state="unknown", submission_attempted=False) from exc
     if exact_id is not None:
         for row in rows:
