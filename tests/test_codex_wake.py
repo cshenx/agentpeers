@@ -189,7 +189,7 @@ class Base(unittest.TestCase):
 
     def fixture_mcp(self, root, actor, tool, *, fixture_id="", legacy=False, chat=C, named="",
                     outcome="queued", gates="", **arguments):
-        source, package, version = ROOT, "agentpeers", "0.11.6"
+        source, package, version = ROOT, "agentpeers", "0.11.8"
         if legacy:
             source = Path(self.legacy.__file__).resolve().parents[1]
             package, version = "_agentpeers_0114", "0.11.4"

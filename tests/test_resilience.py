@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 import uuid
 
 from agentpeers import native
@@ -69,7 +69,8 @@ class Resilience(unittest.TestCase):
             shared.return_value.__enter__.side_effect = FileNotFoundError('no shared server socket')
             result = native.codex_sessions()
         self.assertEqual(result[0]['id'], C)
-        self.assertEqual(stored.call_args_list, [call(12, exact_id=None), call(6, exact_id=None)])
+        self.assertEqual(stored.call_args_list, [call(12, exact_id=None, deadline=ANY), call(12, exact_id=None, deadline=ANY)])
+        self.assertEqual(stored.call_args_list[0].kwargs['deadline'], stored.call_args_list[1].kwargs['deadline'])
         send.assert_not_called()
 
     def test_stalled_initialization_is_replaced_by_new_read_only_process(self):
@@ -85,7 +86,7 @@ class Resilience(unittest.TestCase):
             self.assertEqual(native.codex_sessions()[0]['id'], C)
             self.assertEqual(server.call_count, 2)
             second.call.assert_called_once_with('thread/list', {'limit': 100, 'archived': False})
-            self.assertEqual([c.kwargs['timeout'] for c in server.call_args_list], [12, 6])
+            self.assertEqual([c.kwargs['timeout'] for c in server.call_args_list], [12, 12])
 
     def test_real_stalled_child_is_reaped_and_fresh_child_recovers(self):
         # Exercise actual stdio/process cleanup without launching Codex or agents.
@@ -120,6 +121,37 @@ for line in sys.stdin:
             send.assert_not_called()
             desktop.assert_not_called()
 
+    def test_large_inventory_slower_than_one_response_limit_is_listed(self):
+        # Dec 18, 2026: 183 chats took about 14 s in pages of a few seconds each, past the old 12 s whole-listing budget,
+        # so every send by name failed. Each page here answers within the per-response limit; the total exceeds it.
+        script = '''#!/usr/bin/env python3
+import json, sys, time
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' not in request: continue
+    result = {}
+    if request['method'] == 'thread/list':
+        time.sleep(0.6)
+        page = int((request['params'].get('cursor') or 'p0')[1:])
+        result = {'data': [{'id': 'TARGET' if page == 2 else '00000000-0000-4000-8000-00000000000' + str(page), 'name': 'fixture'}]}
+        if page < 2: result['nextCursor'] = 'p' + str(page + 1)
+    print(json.dumps({'id': request['id'], 'result': result}), flush=True)
+'''.replace('TARGET', C.split(':')[1])
+        with tempfile.TemporaryDirectory(prefix='ap slow inventory ') as folder:
+            root = Path(folder)
+            program = root / 'fixture-codex'
+            program.write_text(script)
+            program.chmod(0o700)
+            env = {'AGENTPEERS_CODEX': str(program), 'CODEX_HOME': str(root)}
+            with patch.dict(os.environ, env), patch.object(native, 'DISCOVERY_BUDGETS', (1, 1)), \
+                 patch.object(native, 'DISCOVERY_TOTAL', 10), patch.object(native, 'SharedServer') as shared, \
+                 patch.object(native, 'send_codex') as send:
+                shared.return_value.__enter__.side_effect = FileNotFoundError('no shared server socket')
+                rows = native.codex_sessions()
+            self.assertEqual(len(rows), 3)
+            self.assertIn(C, [row['id'] for row in rows])
+            send.assert_not_called()
+
     def test_persistent_timeout_preserves_other_runtime_and_unknown_state(self):
         with patch.object(native, 'stored_codex_sessions', side_effect=timed_out()) as stored, \
              patch.object(native, 'claude_sessions', return_value=[{'id': A}]), \
@@ -139,7 +171,7 @@ for line in sys.stdin:
         with patch.object(native, 'stored_codex_sessions', side_effect=native.Unavailable('permission denied')) as stored:
             with self.assertRaisesRegex(native.Unavailable, 'permission denied'):
                 native.codex_sessions()
-            stored.assert_called_once_with(12, exact_id=None)
+            stored.assert_called_once_with(12, exact_id=None, deadline=ANY)
 
     def test_known_exact_recipient_still_works_after_discovery_failure(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {'AGENTPEERS_HOME': home}), \
@@ -198,7 +230,7 @@ for line in sys.stdin:
                     'code': 'codex_discovery_timeout', 'stage': 'discovery', 'attempts': 2,
                     'session_state': 'unknown', 'submission_attempted': False,
                 })
-                self.assertEqual([c.kwargs['timeout'] for c in saved.call_args_list], [12, 6])
+                self.assertEqual([c.kwargs['timeout'] for c in saved.call_args_list], [12, 12])
                 self.assertEqual(rpc.call_args_list, [
                     call('thread/list', {'limit': 100, 'archived': False}),
                     call('thread/list', {'limit': 100, 'archived': False, 'cursor': 'page2'}),

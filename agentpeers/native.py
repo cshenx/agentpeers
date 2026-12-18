@@ -25,7 +25,11 @@ from .unixrpc import SharedServer
 from .desktop_wake import enabled as desktop_wake_enabled
 
 MAX_BYTES = 256_000
-DISCOVERY_BUDGETS = (12, 6)
+# Each attempt's seconds for any single app-server response: a child that answers nothing for that long is stalled and
+# is replaced by a fresh read-only one. Pages of a large inventory each take seconds (183 chats: about 14 s in all on
+# Dec 18, 2026), so the whole listing has its own, larger cap, shared by both attempts.
+DISCOVERY_BUDGETS = (12, 12)
+DISCOVERY_TOTAL = 30
 SENDER_SHELLS = {"/bin/sh", "/bin/bash", "/bin/zsh"}
 HOMEBREW_BASH = re.compile(r"/(?:opt/homebrew|usr/local)/Cellar/bash/[0-9]+(?:\.[0-9]+)+(?:_[0-9]+)?/bin/bash")
 
@@ -324,12 +328,13 @@ def send_codex(destination, envelope, *, before_effect=None):
                              "shared_target_loaded": shared_target_loaded}) from exc
 
 
-def stored_codex_sessions(budget, *, exact_id=None):
+def stored_codex_sessions(budget, *, exact_id=None, deadline=None):
     """Return one exact match as soon as found, or the complete stored listing."""
     rows, seen = [], set()
-    # Initialization and all pages share one budget; a slow server cannot add
-    # a full timeout for every page. A retry uses a fresh read-only process.
-    with AppServer(timeout=budget, deadline=time.monotonic() + budget) as client:
+    # `budget` bounds each response (a stalled child); `deadline` bounds the whole listing, initialization and every
+    # page, so a slow server cannot add a full timeout for every page. A retry uses a fresh read-only process.
+    deadline = time.monotonic() + budget if deadline is None else deadline
+    with AppServer(timeout=budget, deadline=deadline) as client:
         cursor = None
         while True:
             params = {"limit": 100, "archived": False}
@@ -380,9 +385,10 @@ def _exact_loaded_codex_session(client, exact_id):
 
 def codex_sessions(*, exact_id=None):
     """List the complete inventory, or look for evidence of one exact ID."""
+    deadline = time.monotonic() + DISCOVERY_TOTAL
     for attempt, budget in enumerate(DISCOVERY_BUDGETS, 1):
         try:
-            rows = stored_codex_sessions(budget, exact_id=exact_id)
+            rows = stored_codex_sessions(budget, exact_id=exact_id, deadline=deadline)
             break
         except Unavailable as exc:
             if exc.diagnostics.get("code") != "codex_discovery_timeout":
