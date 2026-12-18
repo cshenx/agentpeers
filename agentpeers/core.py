@@ -276,18 +276,28 @@ class Bridge:
             raise ValueError("unread must be true or false")
         key = codex_session_key(actor)
         has_names = self.db.execute("SELECT 1 FROM message_routes WHERE recipient_name IS NOT NULL LIMIT 1").fetchone()
-        rows = None
+        # The actor's name comes from its own runtime's listing only; the other runtime is listed only when that name
+        # holds a route. A Codex actor's own listing is reused, since each Codex listing can take many seconds.
+        claude_actor = actor.startswith("claude:")
+        own = None
         if has_names:
-            # One listing serves both lookups: each Codex listing can take many seconds.
             try:
-                rows = inventory()
-            except native.Unavailable:
+                own = native.claude_sessions() if claude_actor else native.codex_sessions()
+            except Exception:
                 pass
-        name = name_for(actor, rows) if rows is not None else None
+        name = name_for(actor, own) if own is not None else None
         owned = None
         if name and self.db.execute("SELECT 1 FROM message_routes WHERE recipient_name=? LIMIT 1", (name,)).fetchone():
             try:
-                target, _ = resolve_name(name, rows)
+                if claude_actor:
+                    everything = inventory()
+                else:
+                    try:
+                        everything = native.claude_sessions() + own
+                    except Exception as exc:
+                        raise native.Unavailable("Cannot resolve names while claude discovery is unavailable. " + str(exc),
+                                                 code="name_discovery_incomplete", runtime="claude") from exc
+                target, _ = resolve_name(name, everything)
                 if codex_session_key(target["id"]) == key:
                     owned = name
             except native.Unavailable:
