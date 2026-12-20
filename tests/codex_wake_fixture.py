@@ -172,7 +172,8 @@ def main(source, package, actor, message_id, named, outcome, gates):
                     f"while [ ! -e {release} ]; do sleep 0.01; done\nrm {running}\n")
         record = f"printf '%s\\n' {effect} >> {effects}\n"
         steps = gate + record if "before-enqueue" in gates else record + gate
-        binary.write_text("#!/bin/sh\n" + steps + ending.get(outcome, f"printf '%s\\n' {confirmation}\n"))
+        binary.write_text("#!/bin/sh\n[ \"$1\" = queue ] || exit 2\n"
+                          + steps + ending.get(outcome, f"printf '%s\\n' {confirmation}\n"))
         binary.chmod(0o700)
     wake.queue_binary = lambda: str(binary)
     wake.ownership = ownership

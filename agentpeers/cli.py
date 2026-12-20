@@ -79,6 +79,7 @@ def main():
     wake.add_argument("mode", choices=["on", "off", "status"])
     wake.add_argument("chat", nargs="?", help="codex:<full chat id>")
     wake.add_argument("--all", action="store_true", help="with off: turn wake off for every chat")
+    wake.add_argument("--if-unset", action="store_true", help="with on: keep any recorded wake setting")
     checking = sub.add_parser("doctor", help="check local plugin dependencies and registrations without sending")
     checking.add_argument("--probe", help="verify an earlier setup challenge after reading its reply")
     sending = sub.add_parser("send", help="send a message to a local peer session")
@@ -162,11 +163,13 @@ def main():
         elif args.command == "wake":
             if args.all and args.mode != "off":
                 raise ValueError("--all applies only to wake off")
+            if args.if_unset and args.mode != "on":
+                raise ValueError("--if-unset applies only to wake on")
             if args.mode in ("on", "off") and bool(args.chat) == bool(args.all):
                 raise ValueError("name one chat as codex:<full chat id>" + (" or use --all" if args.mode == "off" else ""))
             with Bridge() as bridge:
                 if args.mode == "on":
-                    output = codex_wake.turn_on(bridge.db, args.chat, codex_wake.caller())
+                    output = codex_wake.turn_on(bridge.db, args.chat, codex_wake.caller(), if_unset=args.if_unset)
                 elif args.mode == "off":
                     try:
                         who = codex_wake.caller()

@@ -176,16 +176,18 @@ def caller():
     return None
 
 
-def turn_on(db, chat, by=None):
+def turn_on(db, chat, by=None, *, if_unset=False):
     """Only the person in a terminal, or the chat itself, may turn wake on. A sender never can."""
     chat = chat_id(chat)
     if by is not None and codex_session_key(by) != chat:
         raise ValueError("only the person in a terminal, or the chat itself, can turn wake on for " + chat +
                          "; this command runs in " + by + ". A sender can never turn it on. Nothing changed.")
     who = by or "terminal user (no agent session detected)"
+    conflict = ("DO NOTHING" if if_unset else
+                "DO UPDATE SET enabled=1,on_by=excluded.on_by,on_at=excluded.on_at")
     with db:
         db.execute("INSERT INTO wake_optins(chat,enabled,on_by,on_at) VALUES (?,1,?,?) ON CONFLICT(chat) "
-                   "DO UPDATE SET enabled=1,on_by=excluded.on_by,on_at=excluded.on_at", (chat, who, time.time()))
+                   + conflict, (chat, who, time.time()))
     return status(db, chat)
 
 
@@ -377,11 +379,15 @@ def _record_collected_messages(db, message_ids):
         db.execute("UPDATE messages SET detail=? WHERE id=?", (json.dumps(detail), ident))
 
 
+def _latest_wake(db, chat):
+    return db.execute("SELECT s.*,l.sender_pid,l.started,l.error FROM wake_signals s "
+                      "LEFT JOIN wake_queue_launches l ON l.wake_id=s.id "
+                      "WHERE s.chat=? ORDER BY s.created DESC,s.rowid DESC LIMIT 1", (chat,)).fetchone()
+
+
 def outstanding(db, chat, now):
     """Find a shareable wake and close a dead reservation in the caller's write transaction."""
-    row = db.execute("SELECT s.*,l.sender_pid,l.started,l.error FROM wake_signals s "
-                     "LEFT JOIN wake_queue_launches l ON l.wake_id=s.id "
-                     "WHERE s.chat=? ORDER BY s.created DESC,s.rowid DESC LIMIT 1", (chat,)).fetchone()
+    row = _latest_wake(db, chat)
     if row is None or now - row["created"] > COALESCE_SECONDS:
         return None
     if row["state"] == "queueing":
@@ -410,6 +416,23 @@ def queue_binary():
         if bundled.is_file() and os.access(bundled, os.X_OK):
             return str(bundled)
     return setting("CODEX", "codex")
+
+
+def _wake_still_queued(chat, queue_id):
+    """Confirm the same unedited AgentPeers submission is still pending in Codex."""
+    thread = chat.removeprefix("codex:")
+    try:
+        with native.AppServer(deadline=time.monotonic() + 1, binary=queue_binary()) as client:
+            result = client.call("thread/queue/list", {"threadId": thread, "limit": 100})
+        for item in result["data"]:
+            if item["id"] != queue_id:
+                continue
+            inputs = item["input"]
+            return (len(inputs) == 1 and inputs[0].get("type") == "text"
+                    and inputs[0].get("text") == WAKE_TEXT and not inputs[0].get("text_elements"))
+    except (native.Unavailable, OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass  # Missing, unavailable, or malformed evidence leaves normal wake handling in place.
+    return False
 
 
 class NotWoken(Exception):
@@ -1051,42 +1074,68 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, sender, reques
             db.execute("INSERT OR IGNORE INTO wake_held VALUES (?)", (message_id,))
         return None
     visible_at, running, before_exec = visibility
-    with db:
-        db.execute("BEGIN IMMEDIATE")  # Concurrent senders and inbox reads see each other.
-        # A message ID predates mailbox assignment. Compare the read that
-        # could actually see this message with the time it became visible.
-        already_seen = db.execute(
-            "SELECT m.read_at, m.detail FROM messages m "
-            "LEFT JOIN codex_inbox_reads c ON c.chat=? WHERE m.id=? "
-            "AND (m.read_at IS NOT NULL OR c.read_at>=? OR " + INBOX_SELECTED + ")",
-            (chat, message_id, visible_at)).fetchone()
-        if already_seen:
-            # Acknowledgment also suppresses wake. An unacknowledged match
-            # here has inbox selection evidence.
-            if already_seen["read_at"] is None:
-                # Keep the reason with the message since no wake was reserved.
-                detail = json.loads(already_seen["detail"] or "{}")
-                detail["wake_skip_reason"] = INBOX_COLLECTED_BEFORE_RESERVATION
-                db.execute("UPDATE messages SET detail=? WHERE id=?", (json.dumps(detail), message_id))
-            return None
-        now = time.time()
-        # Keep the combined list readable by earlier builds and record which
-        # observations proved that the CLI had yet to start.
-        saved = db.execute("INSERT OR IGNORE INTO wake_mailbox_visibility VALUES (?,?,?)",
-                           (message_id, visible_at, json.dumps(running + before_exec)))
-        if saved.rowcount and before_exec:
-            db.execute("INSERT INTO wake_mailbox_pre_exec VALUES (?,?)", (message_id, json.dumps(before_exec)))
-        current = outstanding(db, chat, now)
-        if current is not None:
-            if current["state"] not in OUTSTANDING:
-                # Let older senders share a timeout we recognized from a legacy row.
-                db.execute("UPDATE wake_signals SET state='uncertain' WHERE id=?", (current["id"],))
-            linked = db.execute("INSERT OR IGNORE INTO message_wakes VALUES (?,?,1)", (message_id, current["id"]))
-            if linked.rowcount:
-                db.execute("INSERT INTO wake_joins VALUES (?,?)", (message_id, now))
-            return current["id"]
-        wake = _reserve_wake(db, chat, now, root)
-        db.execute("INSERT INTO message_wakes VALUES (?,?,0)", (message_id, wake))
+    checked_queue = False
+    confirmed = None
+    while True:
+        with db:
+            db.execute("BEGIN IMMEDIATE")  # Concurrent senders and inbox reads see each other.
+            if checked_queue and not enabled(db, chat):
+                return None
+            # A message ID predates mailbox assignment. Compare the read that
+            # could actually see this message with the time it became visible.
+            already_seen = db.execute(
+                "SELECT m.read_at, m.detail FROM messages m "
+                "LEFT JOIN codex_inbox_reads c ON c.chat=? WHERE m.id=? "
+                "AND (m.read_at IS NOT NULL OR c.read_at>=? OR " + INBOX_SELECTED + ")",
+                (chat, message_id, visible_at)).fetchone()
+            if already_seen:
+                # Acknowledgment also suppresses wake. An unacknowledged match
+                # here has inbox selection evidence.
+                if already_seen["read_at"] is None:
+                    # Keep the reason with the message since no wake was reserved.
+                    detail = json.loads(already_seen["detail"] or "{}")
+                    detail["wake_skip_reason"] = INBOX_COLLECTED_BEFORE_RESERVATION
+                    db.execute("UPDATE messages SET detail=? WHERE id=?", (json.dumps(detail), message_id))
+                return None
+            now = time.time()
+            # Keep the combined list readable by earlier builds and record which
+            # observations proved that the CLI had yet to start.
+            saved = db.execute("INSERT OR IGNORE INTO wake_mailbox_visibility VALUES (?,?,?)",
+                               (message_id, visible_at, json.dumps(running + before_exec)))
+            if saved.rowcount and before_exec:
+                db.execute("INSERT INTO wake_mailbox_pre_exec VALUES (?,?)", (message_id, json.dumps(before_exec)))
+            current = outstanding(db, chat, now)
+            latest = _latest_wake(db, chat) if current is None else None
+            if latest is not None and latest["id"] == confirmed and latest["state"] == "queued":
+                current = latest
+            if current is not None:
+                if current["state"] not in OUTSTANDING:
+                    # Let older senders share a timeout we recognized from a legacy row.
+                    db.execute("UPDATE wake_signals SET state='uncertain' WHERE id=?", (current["id"],))
+                linked = db.execute("INSERT OR IGNORE INTO message_wakes VALUES (?,?,1)", (message_id, current["id"]))
+                if linked.rowcount:
+                    db.execute("INSERT INTO wake_joins VALUES (?,?)", (message_id, now))
+                return current["id"]
+            queue_id = None
+            if not checked_queue and latest is not None and latest["state"] == "queued":
+                queue_id = json.loads(latest["detail"] or "{}").get("queued_message")
+            if not queue_id:
+                wake = _reserve_wake(db, chat, now, root)
+                db.execute("INSERT INTO message_wakes VALUES (?,?,0)", (message_id, wake))
+                break
+        # The mail is visible before we inspect the queue. A signal still pending
+        # at that point can cover it, even after an earlier inbox read or expiry.
+        # Keep the app-server call outside the mailbox transaction.
+        if _wake_still_queued(chat, queue_id):
+            # Codex persists queued input across app exits. Require an active
+            # desktop owner before relying on a note without opening a link.
+            try:
+                owner = ownership(chat.removeprefix("codex:"), sender=sender)
+            except NotWoken:
+                owner = {}
+            if owner.get("rollout_held_by_app"):
+                confirmed = latest["id"]
+        checked_queue = True
     followup = complete_wake(db, wake, chat, sender=sender, requested_to=requested_to, root=root)
     if followup is not None:
         # Only the owner of the refused wake can reserve this attempt. It uses

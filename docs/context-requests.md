@@ -112,6 +112,8 @@ For the isolated, network-free developer example, run `python3 scripts/context_d
 
 ## Questions back to the Codex chat that launched research
 
+Start with shared project sources when ChatGPT needs facts already recorded in a file or document. In Codex desktop, prefer the native thread reader when it can read the authorized ChatGPT conversation directly. Use the handoff below when a separate ChatGPT research conversation needs a sourced answer from the exact local Codex launcher and has no native way to obtain it.
+
 A local Codex launcher can register a temporary research handoff through the same AgentPeers Context connection. This uses the research chat’s requester identity, never Dot’s identity. Sending a new message to a generic machine peer does not select a coding session and is rejected. For this path, register the launcher first and connect AgentPeers Context at `/mcp/context` if it is not already connected. A Dot topic approval is not required for a research handoff; its permission comes from the launcher’s separate pairing. The local connector and AgentPeers service must already be configured.
 
 1. In the launching Codex chat, call `register_research_handoff` with a new UUID `id`, its display `title`, and the factual `scope` already authorized by the human. Alternatively, run `agentpeers research-register --id UUID --title 'Project lead' --scope 'Project implementation facts only'` from that session. Identity is inferred; do not supply another session’s ID. The returned handoff starts a temporary local relay.
