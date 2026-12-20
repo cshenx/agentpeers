@@ -190,12 +190,13 @@ def claude_sessions(*, require_start=False):
 
 class AppServer:
     """Use the read-only JSON-RPC API for stored Codex discovery."""
-    def __init__(self, timeout=12, deadline=None):
+    def __init__(self, timeout=12, deadline=None, *, binary=None):
         self.timeout = timeout
         self.deadline = deadline
+        self.binary = binary
 
     def __enter__(self):
-        command = [setting("CODEX", "codex"), "app-server"]
+        command = [self.binary or setting("CODEX", "codex"), "app-server"]
         self.proc = subprocess.Popen(command,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, text=True, env=connection_env())

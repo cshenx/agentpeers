@@ -784,6 +784,62 @@ class WakeOnSend(Base):
         self.send(fake, "two")
         self.assertEqual(len(fake.calls), 4)
 
+    def test_fresh_mail_shares_an_older_wake_confirmed_pending_in_codex(self):
+        desktop = Fake()
+        first = self.send(desktop, "first")
+        self.bridge.inbox(C, unread=True)
+        self.bridge.ack(first["id"], C)
+        with (patch.object(native, "AppServer") as server,
+              patch.object(codex_wake, "ownership", return_value={"rollout_held_by_app": [123]})):
+            rpc = server.return_value.__enter__.return_value
+            rpc.call.return_value = {"data": [{"id": QUEUE_ID, "input": [{"type": "text", "text": PINNED}]}]}
+            second = self.send(desktop, "second")
+            self.assertTrue(second["wake"]["coalesced"])
+            self.assertEqual(second["wake"]["id"], first["wake"]["id"])
+            sent_later = time.time() + codex_wake.COALESCE_SECONDS + 1
+            with patch.object(codex_wake.time, "time", return_value=sent_later):
+                third = self.send(desktop, "third")
+                self.assertEqual(third["wake"]["id"], first["wake"]["id"])
+            rpc.call.assert_called_with("thread/queue/list", {"threadId": IDENT, "limit": 100})
+            self.assertEqual(desktop.calls, [self.queue_argv(), self.open_argv()])
+            for row in self.bridge.inbox(C, unread=True):
+                self.bridge.ack(row["id"], C)
+            rpc.call.return_value = {"data": [{"id": QUEUE_ID, "input": [{"type": "text", "text": "Edited"}]}]}
+            fresh = self.send(desktop, "fresh")
+            self.assertNotEqual(fresh["wake"]["id"], first["wake"]["id"])
+            self.assertEqual(desktop.calls, [self.queue_argv(), self.open_argv()] * 2)
+
+    def test_persisted_wake_cannot_replace_opening_an_inactive_chat(self):
+        desktop = Fake()
+        first = self.send(desktop, "first")
+        row, = self.bridge.inbox(C, unread=True)
+        self.bridge.ack(row["id"], C)
+        with patch.object(codex_wake, "_wake_still_queued", return_value=True) as pending:
+            fresh = self.send(desktop, "fresh")
+        pending.assert_called_once_with(C, QUEUE_ID)
+        self.assertNotEqual(fresh["wake"]["id"], first["wake"]["id"])
+        self.assertEqual(desktop.calls, [self.queue_argv(), self.open_argv()] * 2)
+
+    def test_inbox_check_during_queue_lookup_avoids_another_wake(self):
+        desktop = Fake()
+        first = self.send(desktop, "first")
+        self.bridge.inbox(C, unread=True)
+        self.bridge.ack(first["id"], C)
+
+        def read_during_lookup(_chat, _queue):
+            # Use a second connection. The lookup must leave the mailbox unlocked.
+            with Bridge() as recipient:
+                row, = recipient.inbox(C, unread=True)
+                self.assertEqual(row["body"], "second")
+                recipient.ack(row["id"], C)
+            return False
+
+        with patch.object(codex_wake, "_wake_still_queued", side_effect=read_during_lookup):
+            second = self.send(desktop, "second")
+        self.assertIsNone(second["wake"])
+        self.assertIsNotNone(second["read_at"])
+        self.assertEqual(desktop.calls, [self.queue_argv(), self.open_argv()])
+
     def test_stale_wake_stops_coalescing(self):
         fake = Fake()
         self.send(fake, "one")

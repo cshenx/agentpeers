@@ -9,7 +9,7 @@
       ],
       "cwd": "./",
       "env": {
-        "AGENTPEERS_PLUGIN_VERSION": "0.11.9"
+        "AGENTPEERS_PLUGIN_VERSION": "0.11.10"
       }
     }
   }

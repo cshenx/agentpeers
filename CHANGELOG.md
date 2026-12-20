@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.10 — Reuse confirmed queued Codex wakes
+
+- When the desktop still holds the chat and Codex confirms a previously submitted AgentPeers wake is pending, new mail can share that note even after the chat has checked its inbox or the sharing window has expired.
+
 ## 0.11.9 — Skip stale Codex wake prompts
 
 - The Codex plugin includes a prompt hook that skips a queued AgentPeers wake when its mailbox has already been cleared. The hook needs Codex hook trust. Fresh wakes and ordinary prompts proceed as usual.
