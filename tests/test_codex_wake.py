@@ -645,6 +645,28 @@ class WakeOnSend(Base):
         self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
         self.assertEqual(message["receipt"], "saved unread; wake queued")
 
+    def test_action_without_written_reply_wakes_once_and_keeps_fyi_quiet(self):
+        from agentpeers.mcp import dispatch
+
+        fake = Fake()
+        with patch.object(codex_wake.subprocess, "run", side_effect=fake):
+            args = {"to": C, "scope": "test only"}
+            fyi = dispatch("send_message", {**args, "message": "FYI", "expects": "none"}, A)
+            self.assertEqual(fake.calls, [])
+            self.assertEqual(fyi["wake"]["state"], "no_reply_expected")
+            action = {**args, "id": str(uuid.uuid4()), "message": "do the work", "expects": "action"}
+            first = dispatch("send_message", action, A)
+            second = dispatch("send_message", {**action, "id": str(uuid.uuid4())}, A)
+            self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+            self.assertEqual(first["expects"], "action")
+            self.assertEqual(first["wake"]["id"], second["wake"]["id"])
+            self.assertTrue(second["wake"]["coalesced"])
+            for row in self.bridge.inbox(C, unread=True):
+                self.bridge.ack(row["id"], C)
+            repeated = dispatch("send_message", action, A)
+            self.assertEqual(repeated["receipt"], "read")
+            self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()])
+
     def test_alternate_uuid_spelling_uses_the_opted_in_codex_mailbox(self):
         from agentpeers.mcp import dispatch
 

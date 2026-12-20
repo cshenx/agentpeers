@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.11 — Wake for actionable mail without a written reply
+
+- Send actionable work with `expects=action` to qualify for an existing recipient’s wake policy without requesting a written reply. Quiet FYIs continue to use `expects=none`.
+
 ## 0.11.10 — Reuse confirmed queued Codex wakes
 
 - When the desktop still holds the chat and Codex confirms a previously submitted AgentPeers wake is pending, new mail can share that note even after the chat has checked its inbox or the sharing window has expired.

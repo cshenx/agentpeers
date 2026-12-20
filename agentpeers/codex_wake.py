@@ -40,7 +40,7 @@ WAKE_TEXT = ("AgentPeers wake signal. This text was generated automatically by A
              "is already read. If nothing is unread, reply \"No unread AgentPeers messages\" and take no other action.")
 
 DISCLOSURE = ("Wake is off unless turned on for a chat. When it is on for a Codex chat and a message to that chat finds "
-              "no live AgentPeers route, AgentPeers saves the message unread and, when a response is expected, queues a fixed wake signal with "
+              "no live AgentPeers route, AgentPeers saves the message unread and, for actionable mail, receipt requests or replies, queues a fixed wake signal with "
               "codex queue, then opens the app's wake link. The chat runs a turn: the signal appears in it as a "
               "user-looking message that says it came from AgentPeers, not from you, followed by the chat's reply, "
               "and the app may post a turn-complete notification. Each wake turn uses model usage. The peer message "

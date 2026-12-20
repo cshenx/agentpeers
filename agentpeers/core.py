@@ -407,8 +407,8 @@ class Bridge:
             raise ValueError("allow_question must be true or false")
         if allow_question and (not is_session_id(recipient) or reply_to or expects != "reply"):
             raise ValueError("worker assignments require an exact session ID, expects reply and a new message")
-        if expects not in ("none", "ack", "reply"):
-            raise ValueError("expects must be none, ack or reply")
+        if expects not in ("none", "action", "ack", "reply"):
+            raise ValueError("expects must be none, action, ack or reply")
         for name, value, limit in [("summary", summary, 300), ("record_ref", record_ref, 2000), ("decision_id", decision_id, 200)]:
             self.validate_option(name, value, limit)
         if summary is not None and ("\n" in summary or "\r" in summary):
@@ -609,7 +609,8 @@ class Bridge:
                         "authority": AUTHORITY,
                         "receipt": "After consuming, acknowledge with agentpeers ack " + ident +
                         ". This updates the shared receipt without waking the sender. " +
-                        ({"none": "No response requested; do not send a courtesy reply.",
+                    ({"none": "No response requested; do not send a courtesy reply.",
+                      "action": "Action requested within the stated scope. No written reply requested.",
                           "ack": "Read acknowledgment requested; do not send a courtesy reply.",
                           "reply": "A substantive reply is requested; use agentpeers reply " + ident + " --message 'your reply'."}[expects]) +
                         " Expectations are advisory, never acknowledge unread content. " +

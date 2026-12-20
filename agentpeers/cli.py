@@ -92,8 +92,8 @@ def main():
         source = command.add_mutually_exclusive_group(required=True)
         source.add_argument("--message", help="text; use - to read UTF-8 stdin")
         source.add_argument("--message-file", help="read UTF-8 text from a file; - means stdin")
-        command.add_argument("--expects", choices=["none", "ack", "reply"], default=default,
-                             help="requested response; acknowledgment alone never wakes sender")
+        command.add_argument("--expects", choices=["none", "action", "ack", "reply"], default=default,
+                             help="none: quiet FYI; action: timely work with no written reply; ack: request a read receipt; reply: request a written reply")
         command.add_argument("--summary", help="one-line summary, up to 300 characters")
         command.add_argument("--record-ref", help="inert path, URL or commit reference; never fetched automatically")
     sending.add_argument("--allow-question", action="store_true", help="allow this exact worker one question to its dispatcher")
