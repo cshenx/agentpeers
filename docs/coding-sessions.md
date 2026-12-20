@@ -47,14 +47,6 @@ codex
 
 For Codex-to-Codex coordination, use the client's native messaging first. For Claude Code, choose an authorized local Codex recipient with a verified receiving route. Do not take over another conversation or resume it in a terminal as a delivery workaround.
 
-To also reach unloaded **local** desktop chats, tell either agent:
-
-> Enable AgentPeers desktop wake. I understand it may select the destination chat in the app.
-
-The agent runs its installed plugin’s `bin/agentpeers desktop-wake enable` once. From a source checkout, you can run `./bin/agentpeers desktop-wake enable` yourself.
-
-Both clients share this setting through the message-store directory. On a send to an unloaded desktop chat, AgentPeers opens that exact chat using the app’s native link, waits for its receiver, then delivers the message as tool output. **The app may select the destination chat.** It does not move the conversation into a terminal or add a background service. Use `desktop-wake disable` to return to loaded receivers only; `desktop-wake status` checks the setting without opening anything. Enable this only with the human’s permission; ordinary message authorization is still required.
-
 #### Wake a Codex chat in ChatGPT.app (opt-in)
 
 Codex desktop inside ChatGPT.app (26.1117.31558) has no desktop channel that AgentPeers can deliver to. A message to one of its chats is saved unread in that chat's AgentPeers mailbox, and the chat sees it only when it next runs a turn. **Wake** makes it run that turn. It is off for every chat until you turn it on for one:
@@ -67,6 +59,10 @@ agentpeers wake status
 ```
 
 Only you, in your own terminal, or the chat itself can turn wake on. A sender never can: the command refuses when it runs inside a Claude Code session or a different Codex chat, and it records who turned wake on and when. To have an agent do it, ask the Codex chat itself; a Claude Code session is refused. Anyone can turn it off. Setting `AGENTPEERS_WAKE=off` in a client's environment overrides everything, including desktop wake; it applies to the AgentPeers processes started with it. `list_sessions` and `agentpeers list` show `wake: on` or `off` for each Codex chat, and setup reports which chats have it on.
+
+For a receiving role with standing approval, its new Codex chat can run its installed plugin’s `bin/agentpeers wake on codex:<its-own-full-id> --if-unset` at enrollment. This records an initial setting and preserves any existing choice, including an explicit off. A role name or message alone cannot authorize enrollment.
+
+The older global `desktop-wake` option applies to builds with the legacy desktop IPC receiver. It opens and may select a destination chat before attempting native tool-output delivery. Existing installations can inspect that option with `desktop-wake status`. Use the per-chat wake above for current desktop setups.
 
 `wake off` saves the setting, then waits up to 20 seconds total for claimed launchers for the selected chats to enter `codex queue` or exit. If the wait times out, the command exits with an error and the setting stays off. A launcher still holding its claim can enter `codex queue` later. A queue already started can still enqueue and open the app link after `wake off` returns. An already-running 0.11.4 sender can also start a queue after `wake off` returns because it does not participate in launch tracking.
 

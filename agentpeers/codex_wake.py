@@ -176,16 +176,18 @@ def caller():
     return None
 
 
-def turn_on(db, chat, by=None):
+def turn_on(db, chat, by=None, *, if_unset=False):
     """Only the person in a terminal, or the chat itself, may turn wake on. A sender never can."""
     chat = chat_id(chat)
     if by is not None and codex_session_key(by) != chat:
         raise ValueError("only the person in a terminal, or the chat itself, can turn wake on for " + chat +
                          "; this command runs in " + by + ". A sender can never turn it on. Nothing changed.")
     who = by or "terminal user (no agent session detected)"
+    conflict = ("DO NOTHING" if if_unset else
+                "DO UPDATE SET enabled=1,on_by=excluded.on_by,on_at=excluded.on_at")
     with db:
         db.execute("INSERT INTO wake_optins(chat,enabled,on_by,on_at) VALUES (?,1,?,?) ON CONFLICT(chat) "
-                   "DO UPDATE SET enabled=1,on_by=excluded.on_by,on_at=excluded.on_at", (chat, who, time.time()))
+                   + conflict, (chat, who, time.time()))
     return status(db, chat)
 
 

@@ -325,6 +325,13 @@ class OptIn(Base):
         code, out, _ = run("wake", "status", C)
         self.assertEqual(json.loads(out)["chats"][0]["wake"], "off")
         self.assertIn("AGENTPEERS_WAKE=off", json.loads(out)["disclosure"])
+        code, out, _ = run("wake", "on", C, "--if-unset", by=caller)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["chats"][0]["recorded"], "off")
+        code, out, _ = run("wake", "on", OTHER, "--if-unset", by=OTHER)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["chats"][0]["recorded"], "on")
+        self.assertEqual(run("wake", "on", OTHER, "--if-unset", by=A)[0], 1)
 
     def test_off_for_one_chat_and_for_all(self):
         codex_wake.turn_on(self.bridge.db, C, None)
