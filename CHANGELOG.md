@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.9 — Skip stale Codex wake prompts
+
+- The Codex plugin includes a prompt hook that skips a queued AgentPeers wake when its mailbox has already been cleared. The hook needs Codex hook trust. Fresh wakes and ordinary prompts proceed as usual.
+
 ## 0.11.8 — Codex discovery copes with many chats
 
 - Codex discovery failed on every attempt once the stored chat list grew large: on Dec 18, 2026, 183 chats took about 14 s to list, in pages of a few seconds each, while one listing had 12 s in all and its retry 6 s. Every send or alert addressed to a Codex chat by name failed, and so did an exact-ID lookup for a chat beyond the first pages.

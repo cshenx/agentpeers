@@ -13,6 +13,9 @@ from .stdio import write_stdout_line
 
 
 def main():
+    if sys.argv[1:] == ["_filter-codex-wake"]:
+        from .wake_filter import main as filter_wake
+        return filter_wake()
     if len(sys.argv) > 1 and sys.argv[1] == "personal":
         from .personal.cli import main as personal_main
         return personal_main(sys.argv[2:])

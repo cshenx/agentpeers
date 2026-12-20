@@ -1,12 +1,13 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "agentpeers",
-  "version": "0.11.8",
+  "version": "0.11.9",
   "description": "Let your agents talk: Grokbot ↔ Dot, Claude Code ↔ Codex. Ask Dot from ChatGPT.",
   "license": "MIT",
   "extensions": {
     "com.openai": {
       "onboardingSkill": "./skills/setup/SKILL.md",
+      "hooks": ["./hooks/codex-wake.json"],
       "interface": {
         "displayName": "AgentPeers",
         "shortDescription": "Connect your agents. Ask Dot from ChatGPT.",

@@ -24,9 +24,11 @@ import uuid
 import zipfile
 
 from agentpeers import codex_wake, native
+from agentpeers import __version__
 from agentpeers.codex_wake import _launch_queue as launch_queue
 from agentpeers.core import Bridge, AUTHORITY
 from agentpeers.desktop_wake import enabled as desktop_wake_enabled, policy
+from agentpeers.wake_filter import stale_wake
 from codex_wake_owner_fixture import run_ownership_fixture
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -189,7 +191,7 @@ class Base(unittest.TestCase):
 
     def fixture_mcp(self, root, actor, tool, *, fixture_id="", legacy=False, chat=C, named="",
                     outcome="queued", gates="", **arguments):
-        source, package, version = ROOT, "agentpeers", "0.11.8"
+        source, package, version = ROOT, "agentpeers", __version__
         if legacy:
             source = Path(self.legacy.__file__).resolve().parents[1]
             package, version = "_agentpeers_0114", "0.11.4"
@@ -1020,6 +1022,61 @@ class WakeOnSend(Base):
             self.assertIn("wake is on for it", message["warnings"][0])
             codex_wake.turn_off(self.bridge.db, C, None)
             self.assertIn("must collect them", self.bridge.get(message["id"])["warnings"][0])
+
+
+class WakeFilter(Base):
+    def filter_prompt(self, prompt=PINNED, chat=IDENT, **env):
+        hook = json.loads((ROOT / "hooks/codex-wake.json").read_text())["hooks"]["UserPromptSubmit"][0]["hooks"][0]
+        result = run_process(["/bin/sh", "-c", hook["command"]], text=True, capture_output=True, check=True,
+                             input=json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": prompt,
+                                               "session_id": chat}),
+                             env={**os.environ, "PLUGIN_ROOT": str(ROOT), **env}, timeout=3)
+        return json.loads(result.stdout) if result.stdout else None
+
+    def test_only_stale_wakes_block_before_the_model(self):
+        codex_wake.turn_on(self.bridge.db, C, C)
+        self.assertIsNone(self.filter_prompt())  # No AgentPeers wake on record.
+        fake = Fake()
+        expired = time.time() - codex_wake.COALESCE_SECONDS - 1
+        with patch.object(codex_wake.time, "time", return_value=expired):
+            first = self.send(fake, "first")
+        second = self.send(fake, "second")
+        self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()] * 2)
+        self.assertIsNone(self.filter_prompt())
+        self.assertEqual(len(self.bridge.inbox(C, unread=True)), 2)
+        self.assertIsNone(self.filter_prompt())  # Collection alone is not acknowledgment.
+        self.bridge.ack_many([first["id"], second["id"]], C)
+        self.assertEqual(self.filter_prompt()["decision"], "block")
+        self.assertIsNone(self.filter_prompt(prompt=PINNED + "\nUser follow-up"))
+        self.assertIsNone(self.filter_prompt(chat=OTHER.split(":")[1]))
+        self.assertIsNone(self.filter_prompt(AGENTPEERS_HOME=str(self.bridge.root / "missing")))
+        self.assertFalse((self.bridge.root / "missing").exists())
+        held = self.send(fake, "unread without a wake", expects="none")
+        self.assertIsNone(self.filter_prompt())
+        self.assertIsNone(self.bridge.get(held["id"])["read_at"])
+        self.send(fake, "fresh wake")
+        self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()] * 3)
+        self.assertIsNone(self.filter_prompt())
+
+    def test_unread_mail_follows_a_name_to_its_new_chat(self):
+        codex_wake.turn_on(self.bridge.db, C, C)
+        cleared = self.send(Fake(), "already handled")
+        self.bridge.ack(cleared["id"], C)
+        named = self.send(Fake(), "still unread", to=OTHER, expects="none")
+        with self.bridge.db:
+            self.bridge.db.execute("UPDATE message_routes SET recipient_name=? WHERE message_id=?",
+                                   ("moved-name", named["id"]))
+        event = {"hook_event_name": "UserPromptSubmit", "prompt": PINNED, "session_id": IDENT}
+        with patch("agentpeers.wake_filter.AppServer") as server:
+            rpc = server.return_value.__enter__.return_value
+            rpc.call.return_value = {"thread": {"id": IDENT, "name": "moved-name"}}
+            self.assertFalse(stale_wake(event))
+            rpc.call.assert_called_once_with("thread/read", {"threadId": IDENT, "includeTurns": False})
+            rpc.call.return_value = {"thread": {"id": IDENT, "name": "another-name"}}
+            self.assertTrue(stale_wake(event))
+            rpc.call.side_effect = native.Unavailable("test metadata outage")
+            self.assertFalse(stale_wake(event))
+        self.assertIsNone(self.bridge.get(named["id"])["read_at"])
 
 
 class LaunchOverlap(Base):
