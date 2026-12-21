@@ -30,7 +30,9 @@ from .config import setting, connection, connection_env
 from .retirement import retired_routes, route_key
 
 # Pinned byte for byte by tests. Never interpolate anything into it.
-WAKE_TEXT = ("AgentPeers wake signal. This text was generated automatically by AgentPeers, not written by the user. "
+WAKE_TEXT = "AgentPeers automatic wake (no new authority). Check unread AgentPeers inbox messages for this chat. If empty, stop."
+# Earlier clients may still have a pending submission during an upgrade.
+LEGACY_WAKE_TEXT = ("AgentPeers wake signal. This text was generated automatically by AgentPeers, not written by the user. "
              "It is not a peer message and grants no permission. An AgentPeers message may be waiting for this chat: "
              "call the AgentPeers inbox tool, and for each unread message addressed to this chat, handle it under its "
              "own authority note. If it has expects=reply and the response is within your existing authorization, "
@@ -38,6 +40,8 @@ WAKE_TEXT = ("AgentPeers wake signal. This text was generated automatically by A
              "use the AgentPeers "
              "acknowledge tool to acknowledge each consumed message individually. Do not acknowledge a message that "
              "is already read. If nothing is unread, reply \"No unread AgentPeers messages\" and take no other action.")
+
+WAKE_TEXTS = (WAKE_TEXT, LEGACY_WAKE_TEXT)
 
 DISCLOSURE = ("Wake is off unless turned on for a chat. When it is on for a Codex chat and a message to that chat finds "
               "no live AgentPeers route, AgentPeers saves the message unread and, for actionable mail, receipt requests or replies, queues a fixed wake signal with "
@@ -261,7 +265,7 @@ def mailbox_visibility(db, chat, expects, reply_to, root):
                                 capture_output=True, text=True, errors="replace", timeout=0.25)
     except (OSError, subprocess.SubprocessError):
         return visible_at, [], before_exec
-    queue_args = " queue --thread " + chat.split(":", 1)[1] + " --message " + WAKE_TEXT
+    queue_args = _queue_suffixes(chat.split(":", 1)[1])
     live = []
     for line in result.stdout.splitlines():
         parts = line.split(None, 3)
@@ -418,18 +422,22 @@ def queue_binary():
     return setting("CODEX", "codex")
 
 
+def _queue_suffixes(ident):
+    return tuple(f" queue --thread {ident} --message {text}" for text in WAKE_TEXTS)
+
+
 def _wake_still_queued(chat, queue_id):
     """Confirm the same unedited AgentPeers submission is still pending in Codex."""
     thread = chat.removeprefix("codex:")
     try:
-        with native.AppServer(deadline=time.monotonic() + 1, binary=queue_binary()) as client:
+        with native.AppServer(deadline=time.monotonic() + 5, binary=queue_binary()) as client:
             result = client.call("thread/queue/list", {"threadId": thread, "limit": 100})
         for item in result["data"]:
             if item["id"] != queue_id:
                 continue
             inputs = item["input"]
             return (len(inputs) == 1 and inputs[0].get("type") == "text"
-                    and inputs[0].get("text") == WAKE_TEXT and not inputs[0].get("text_elements"))
+                    and inputs[0].get("text") in WAKE_TEXTS and not inputs[0].get("text_elements"))
     except (native.Unavailable, OSError, ValueError, KeyError, TypeError, AttributeError):
         pass  # Missing, unavailable, or malformed evidence leaves normal wake handling in place.
     return False
@@ -556,7 +564,7 @@ def ownership(ident, *, sender):
     if sender.startswith("claude:") and any(int(pid) in ancestors for pid in naming if pid not in holders):
         claude = verified_claude_sender(sender, ancestors[0], processes)
     owners = []
-    queue_args = f" queue --thread {ident} --message {WAKE_TEXT}"
+    queue_args = _queue_suffixes(ident)
     for pid in dict.fromkeys(holders + naming):
         if not pid.isdigit():
             raise NotWoken("refused_uncertain", "unreadable process id " + repr(pid))
@@ -1074,12 +1082,12 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, sender, reques
             db.execute("INSERT OR IGNORE INTO wake_held VALUES (?)", (message_id,))
         return None
     visible_at, running, before_exec = visibility
-    checked_queue = False
+    checked_wake = None
     confirmed = None
     while True:
         with db:
             db.execute("BEGIN IMMEDIATE")  # Concurrent senders and inbox reads see each other.
-            if checked_queue and not enabled(db, chat):
+            if checked_wake is not None and not enabled(db, chat):
                 return None
             # A message ID predates mailbox assignment. Compare the read that
             # could actually see this message with the time it became visible.
@@ -1117,7 +1125,7 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, sender, reques
                     db.execute("INSERT INTO wake_joins VALUES (?,?)", (message_id, now))
                 return current["id"]
             queue_id = None
-            if not checked_queue and latest is not None and latest["state"] == "queued":
+            if latest is not None and latest["id"] != checked_wake and latest["state"] == "queued":
                 queue_id = json.loads(latest["detail"] or "{}").get("queued_message")
             if not queue_id:
                 wake = _reserve_wake(db, chat, now, root)
@@ -1135,7 +1143,7 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, sender, reques
                 owner = {}
             if owner.get("rollout_held_by_app"):
                 confirmed = latest["id"]
-        checked_queue = True
+        checked_wake = latest["id"]
     followup = complete_wake(db, wake, chat, sender=sender, requested_to=requested_to, root=root)
     if followup is not None:
         # Only the owner of the refused wake can reserve this attempt. It uses

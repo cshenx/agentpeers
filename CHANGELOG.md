@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.12 — Shorter Codex wake notices
+
+- Queue a short inbox reminder and recognize existing long notices when sharing or filtering a wake. Allow more time to confirm a pending note and recheck if another sender replaces it during lookup.
+
 ## 0.11.11 — Wake for actionable mail without a written reply
 
 - Send actionable work with `expects=action` to qualify for an existing recipient’s wake policy without requesting a written reply. Quiet FYIs continue to use `expects=none`.

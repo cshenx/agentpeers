@@ -8,7 +8,7 @@ import sys
 import time
 
 from .addressing import codex_session_key
-from .codex_wake import WAKE_TEXT, chat_id
+from .codex_wake import WAKE_TEXTS, chat_id
 from .core import state_dir
 from .native import AppServer, Unavailable, owned_path
 
@@ -37,7 +37,7 @@ def unread_for_wake(db, chat, name=None):
 
 def stale_wake(event):
     if (not isinstance(event, dict) or event.get("hook_event_name") != "UserPromptSubmit"
-            or event.get("prompt") != WAKE_TEXT or not isinstance(event.get("session_id"), str)):
+            or event.get("prompt") not in WAKE_TEXTS or not isinstance(event.get("session_id"), str)):
         return False
     try:
         chat = chat_id(event["session_id"])
