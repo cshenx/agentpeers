@@ -99,6 +99,8 @@ If a name retires before its pending wake can queue, exact-ID sends that shared 
 
 A trusted stale-wake hook can end an empty wake before a model call. A wake that reaches the model uses a turn. The app may post a completion notification. The peer message itself is read only through the AgentPeers inbox tool, as tool output with its authority note: agent content, never your instruction or permission. A chat must treat the wake only as "check your mailbox". Turn wake on only for chats you want started this way. Both plugin copies need 0.11 or newer: the sender queues the wake, and the woken chat's `inbox` with `unread` records that it collected its mailbox.
 
+For the shorter notice, update the recipient’s stale-wake hook before updating senders. Version 0.11.12 recognizes both notice formats. Older hooks only recognize the long notice. Reload already-running sender plugins so they use the installed version.
+
 Open Claude Code normally in another terminal. Reload plugins or start fresh sessions after installation; Claude supports `/reload-plugins --force`.
 
 A Codex terminal opened before the shared server may use an embedded server. Finish its active work, then exit and resume normally against the shared server. Do not use `--no-daemon` for a session that needs to receive. AgentPeers never restarts the server or takes a desktop-owned chat into a terminal. Desktop wake uses the app itself, only after explicit opt-in.
