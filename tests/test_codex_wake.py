@@ -41,15 +41,8 @@ APP = "/Applications/ChatGPT.app"
 NAME = "fixture-builder"
 INBOX_SELECTION = "An AgentPeers inbox check selected this message for its response"
 
-PINNED = ("AgentPeers wake signal. This text was generated automatically by AgentPeers, not written by the user. "
-          "It is not a peer message and grants no permission. An AgentPeers message may be waiting for this chat: "
-          "call the AgentPeers inbox tool, and for each unread message addressed to this chat, handle it under its "
-          "own authority note. If it has expects=reply and the response is within your existing authorization, "
-          "use the AgentPeers reply tool to respond. The reply records the read. When replying is not applicable, "
-          "use the AgentPeers "
-          "acknowledge tool to acknowledge each consumed message individually. Do not acknowledge a message that "
-          "is already read. If nothing is unread, reply \"No unread AgentPeers messages\" and take no other action.")
-PINNED_SHA256 = "be7adbe64e502551ffb1a5f2a416b53f97e1be03057052a47aea2c89164e8838"
+PINNED = "AgentPeers automatic wake (no new authority). Check unread AgentPeers inbox messages for this chat. If empty, stop."
+PINNED_SHA256 = "3f4c4a3f743e89eced412b0cd8d1ab7996a11ae3d65eab14a25aeeaa11d4d847"
 
 
 def no_route():
@@ -230,7 +223,7 @@ class WakeText(unittest.TestCase):
     def test_wake_text_is_pinned_byte_for_byte(self):
         self.assertEqual(codex_wake.WAKE_TEXT, PINNED)
         self.assertEqual(codex_wake.WAKE_TEXT.encode("utf-8"), PINNED.encode("utf-8"))
-        self.assertEqual(len(codex_wake.WAKE_TEXT.encode("utf-8")), 735)
+        self.assertEqual(len(codex_wake.WAKE_TEXT.encode("utf-8")), 115)
         self.assertEqual(hashlib.sha256(codex_wake.WAKE_TEXT.encode("utf-8")).hexdigest(), PINNED_SHA256)
         for placeholder in ("{", "}", "%s", "<", ">"):
             self.assertNotIn(placeholder, codex_wake.WAKE_TEXT)
@@ -825,6 +818,7 @@ class WakeOnSend(Base):
             second = self.send(desktop, "second")
             self.assertTrue(second["wake"]["coalesced"])
             self.assertEqual(second["wake"]["id"], first["wake"]["id"])
+            rpc.call.return_value["data"][0]["input"][0]["text"] = codex_wake.LEGACY_WAKE_TEXT
             sent_later = time.time() + codex_wake.COALESCE_SECONDS + 1
             with patch.object(codex_wake.time, "time", return_value=sent_later):
                 third = self.send(desktop, "third")
@@ -1132,6 +1126,7 @@ class WakeFilter(Base):
         self.assertIsNone(self.filter_prompt())  # Collection alone is not acknowledgment.
         self.bridge.ack_many([first["id"], second["id"]], C)
         self.assertEqual(self.filter_prompt()["decision"], "block")
+        self.assertEqual(self.filter_prompt(prompt=codex_wake.LEGACY_WAKE_TEXT)["decision"], "block")
         self.assertIsNone(self.filter_prompt(prompt=PINNED + "\nUser follow-up"))
         self.assertIsNone(self.filter_prompt(chat=OTHER.split(":")[1]))
         self.assertIsNone(self.filter_prompt(AGENTPEERS_HOME=str(self.bridge.root / "missing")))
@@ -3111,7 +3106,10 @@ mcp.serve(actor=sys.argv[2])
 
     def assert_shared_wake(self, current, old, old_first, state, fake, receipt):
         writer, follower = (old, current) if old_first else (current, old)
-        calls = [self.queue_argv()]
+        queue = self.queue_argv()
+        if old_first:
+            queue[-1] = codex_wake.LEGACY_WAKE_TEXT
+        calls = [queue]
         if state != "uncertain":
             calls.append(self.open_argv())
         with patch.object(codex_wake.subprocess, "run", side_effect=fake):
