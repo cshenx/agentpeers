@@ -3106,7 +3106,10 @@ mcp.serve(actor=sys.argv[2])
 
     def assert_shared_wake(self, current, old, old_first, state, fake, receipt):
         writer, follower = (old, current) if old_first else (current, old)
-        calls = [self.queue_argv()]
+        queue = self.queue_argv()
+        if old_first:
+            queue[-1] = codex_wake.LEGACY_WAKE_TEXT
+        calls = [queue]
         if state != "uncertain":
             calls.append(self.open_argv())
         with patch.object(codex_wake.subprocess, "run", side_effect=fake):
