@@ -8,7 +8,7 @@ import sys
 import time
 
 from .addressing import codex_session_key
-from .codex_wake import WAKE_TEXTS, chat_id
+from .codex_wake import WAKE_TEXTS, chat_id, queue_binary
 from .core import state_dir
 from .native import AppServer, Unavailable, owned_path
 
@@ -17,7 +17,7 @@ def current_name(chat):
     # Query only metadata for this thread. An unresolved name must leave the wake
     # eligible because a named mailbox can move to a different session.
     thread_id = chat.removeprefix("codex:")
-    with AppServer(deadline=time.monotonic() + 0.8) as client:
+    with AppServer(deadline=time.monotonic() + 5, binary=queue_binary()) as client:
         thread = client.call("thread/read", {"threadId": thread_id, "includeTurns": False})["thread"]
     name = thread["name"]
     if thread["id"] != thread_id or (name is not None and not isinstance(name, str)):
