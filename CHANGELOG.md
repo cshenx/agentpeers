@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.13 — Stale wake checks on busy desktops
+
+- Use the desktop Codex binary and allow five seconds to verify the current chat name before allowing a wake with uncertain mailbox ownership.
+
 ## 0.11.12 — Shorter Codex wake notices
 
 - Queue a short inbox reminder and recognize existing long notices when sharing or filtering a wake. Allow more time to confirm a pending note and recheck if another sender replaces it during lookup.
