@@ -6,7 +6,7 @@
           {
             "type": "command",
             "command": "\"$PLUGIN_ROOT/bin/agentpeers\" _filter-codex-wake",
-            "timeout": 2
+            "timeout": 10
           }
         ]
       }
