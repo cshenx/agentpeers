@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.14 — Expire wakes without waking for unrelated mail
+
+- Skip queued wakes after their actionable mail is read. Leave unrelated unread mail in the inbox for the next ordinary check.
+
 ## 0.11.13 — Stale wake checks on busy desktops
 
 - Use the desktop Codex binary and allow five seconds to verify the current chat name before allowing a wake with uncertain mailbox ownership.
