@@ -59,6 +59,8 @@ COALESCE_SECONDS = 3600
 QUEUE_OUTCOME_WAIT = 60
 # 0.11.4 has no sender or launch claim to distinguish progress from abandonment.
 UNTRACKED_QUEUE_OUTCOME_WAIT = 2
+# The filter protects an in-progress sender during this pending-queue check.
+QUEUE_SHARE_WINDOW = 60
 QUEUE_COMMAND_TIMEOUT = 20
 OUTSTANDING = ("queueing", "queued", "uncertain")
 PRE_QUEUE_TERMINAL = ("failed", "refused_owner", "refused_uncertain", "refused_retired", "refused_retirement_unverified")
@@ -1114,7 +1116,8 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, sender, reques
                 db.execute("INSERT INTO wake_mailbox_pre_exec VALUES (?,?)", (message_id, json.dumps(before_exec)))
             current = outstanding(db, chat, now)
             latest = _latest_wake(db, chat) if current is None else None
-            if latest is not None and latest["id"] == confirmed and latest["state"] == "queued":
+            if (latest is not None and latest["id"] == confirmed and latest["state"] == "queued"
+                    and now - visible_at < QUEUE_SHARE_WINDOW):
                 current = latest
             if current is not None:
                 if current["state"] not in OUTSTANDING:
@@ -1125,7 +1128,8 @@ def after_unavailable(db, message_id, chat, expects, reply_to, *, sender, reques
                     db.execute("INSERT INTO wake_joins VALUES (?,?)", (message_id, now))
                 return current["id"]
             queue_id = None
-            if latest is not None and latest["id"] != checked_wake and latest["state"] == "queued":
+            if (latest is not None and latest["id"] != checked_wake and latest["state"] == "queued"
+                    and now - visible_at < QUEUE_SHARE_WINDOW):
                 queue_id = json.loads(latest["detail"] or "{}").get("queued_message")
             if not queue_id:
                 wake = _reserve_wake(db, chat, now, root)

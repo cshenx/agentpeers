@@ -1132,17 +1132,70 @@ class WakeFilter(Base):
         self.assertIsNone(self.filter_prompt(AGENTPEERS_HOME=str(self.bridge.root / "missing")))
         self.assertFalse((self.bridge.root / "missing").exists())
         held = self.send(fake, "unread without a wake", expects="none")
-        self.assertIsNone(self.filter_prompt())
+        self.assertEqual(self.filter_prompt()["decision"], "block")
         self.assertIsNone(self.bridge.get(held["id"])["read_at"])
         self.send(fake, "fresh wake")
         self.assertEqual(fake.calls, [self.queue_argv(), self.open_argv()] * 3)
         self.assertIsNone(self.filter_prompt())
 
+    def test_pending_queue_can_run_before_fresh_mail_joins_it(self):
+        codex_wake.turn_on(self.bridge.db, C, C)
+        desktop = Fake()
+        old = self.send(desktop, "old action", expects="action")
+        self.bridge.ack(old["id"], C)
+        event = {"hook_event_name": "UserPromptSubmit", "prompt": PINNED, "session_id": IDENT}
+
+        def owns_chat(*args, **kwargs):
+            self.assertFalse(stale_wake(event))
+            return {"rollout_held_by_app": [123]}
+
+        with (patch.object(codex_wake, "_wake_still_queued", return_value=True),
+              patch.object(codex_wake, "ownership", side_effect=owns_chat)):
+            fresh = self.send(desktop, "fresh action", expects="action")
+        self.assertTrue(fresh["wake"]["coalesced"])
+        self.assertEqual(old["wake"]["id"], fresh["wake"]["id"])
+        self.assertEqual(desktop.calls, [self.queue_argv(), self.open_argv()])
+
+    def test_hook_does_not_block_while_sender_commits_a_queue_join(self):
+        codex_wake.turn_on(self.bridge.db, C, C)
+        desktop = Fake()
+        old = self.send(desktop, "old action", expects="action")
+        self.bridge.ack(old["id"], C)
+        event = {"hook_event_name": "UserPromptSubmit", "prompt": PINNED, "session_id": IDENT}
+        outstanding = codex_wake.outstanding
+
+        def owns_chat(*args, **kwargs):
+            return {"rollout_held_by_app": [123]}
+
+        def check_during_write(db, chat, now):
+            # Make the tentative message too old to count in the hook. The
+            # hook must still fail open because the sender holds the write lock.
+            with patch.object(codex_wake.time, "time",
+                              return_value=now + codex_wake.QUEUE_SHARE_WINDOW + 1):
+                self.assertFalse(stale_wake(event))
+            return outstanding(db, chat, now)
+
+        with (patch.object(codex_wake, "_wake_still_queued", return_value=True),
+              patch.object(codex_wake, "ownership", side_effect=owns_chat),
+              patch.object(codex_wake, "outstanding", side_effect=check_during_write)):
+            fresh = self.send(desktop, "fresh action", expects="action")
+        self.assertTrue(fresh["wake"]["coalesced"])
+        self.assertEqual(old["wake"]["id"], fresh["wake"]["id"])
+
     def test_unread_mail_follows_a_name_to_its_new_chat(self):
         codex_wake.turn_on(self.bridge.db, C, C)
         cleared = self.send(Fake(), "already handled")
         self.bridge.ack(cleared["id"], C)
-        named = self.send(Fake(), "still unread", to=OTHER, expects="none")
+        quiet = self.send(Fake(), "unread FYI", to=OTHER, expects="none")
+        with self.bridge.db:
+            self.bridge.db.execute("UPDATE message_routes SET recipient_name=? WHERE message_id=?",
+                                   ("moved-name", quiet["id"]))
+        with patch("agentpeers.wake_filter.AppServer") as server:
+            self.assertTrue(stale_wake({"hook_event_name": "UserPromptSubmit",
+                                        "prompt": PINNED, "session_id": IDENT}))
+            server.assert_not_called()
+        codex_wake.turn_on(self.bridge.db, OTHER, OTHER)
+        named = self.send(Fake(), "still unread", to=OTHER, expects="action")
         with self.bridge.db:
             self.bridge.db.execute("UPDATE message_routes SET recipient_name=? WHERE message_id=?",
                                    ("moved-name", named["id"]))
